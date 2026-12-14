@@ -1,7 +1,7 @@
 version=1
-generated_utc=2026-12-14T16:55:00Z
-valid_until_utc=2026-12-15T22:55:00Z
-as_of=Mon 14 Dec 2026, 18:55 Tallinn
+generated_utc=2026-12-14T22:55:00Z
+valid_until_utc=2026-12-16T04:55:00Z
+as_of=Tue 15 Dec 2026, 00:55 Tallinn
 # ccy=CODE,tide(cb+inv+tr),month,week,crowd_pct,cb,inv,tr
 ccy=USD,4,1,1,63,2,2,0
 ccy=EUR,1,1,0,22,1,-1,1
