@@ -17,7 +17,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.10"
+#property version   "1.20"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -75,7 +75,8 @@ input group "Pairs"
 input string       InpSymbols      = "";        // Pairs to consider (empty = all 28 majors/crosses)
 input string       InpSuffix       = "";        // Broker suffix, e.g. .m
 input int          InpMaxPairs     = 3;         // Max pairs per day (best-ranked first)
-input int          InpMaxOpen      = 3;         // Max open trades at once
+input int          InpMaxOpen      = 3;         // Max open trades at once (prop accounts)
+input int          InpMaxOpenPers  = 0;         // Max open trades, personal account (0 = no limit; loss limits still apply)
 input int          InpMaxPerCcy    = 2;         // Max trades leaning the same way on one currency (e.g. 2 x USD long)
 
 input group "Entry"
@@ -101,7 +102,7 @@ input group "Risk per trade (%)"
 input double       InpRiskFullProp = 0.5;        // Prop: all 3 lines agree
 input double       InpRiskPullProp = 0.25;       // Prop: pullback-only day
 input double       InpRiskFullPers = 1.0;        // Personal: all 3 lines agree
-input double       InpRiskPullPers = 0.25;       // Personal: pullback-only day
+input double       InpRiskPullPers = 0.25;       // Personal: not used (personal trades All-3-agree pairs only)
 
 input group "Custom profile"
 input double       InpCustDaily    = 5;          // Custom: daily loss %
@@ -120,6 +121,8 @@ input bool         InpShowPanel    = true;       // Show the plan dashboard on t
 
 //--- currencies
 string CCY[8] = {"USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD"};
+// the 9 pairs on the Tide Monitor "All 3 agree" tab (personal account trades only these)
+string PAIRS9[9] = {"USDCHF","USDJPY","GBPUSD","EURUSD","AUDUSD","NZDUSD","USDCAD","AUDNZD","EURGBP"};
 string PAIRS28[28] = {"EURUSD","GBPUSD","AUDUSD","NZDUSD","USDJPY","USDCHF","USDCAD",
                       "EURGBP","EURJPY","EURCHF","EURAUD","EURNZD","EURCAD",
                       "GBPJPY","GBPCHF","GBPAUD","GBPNZD","GBPCAD",
@@ -419,7 +422,8 @@ void BuildPairs()
   {
    string list[];
    int n;
-   if(InpSymbols == "") { n = 28; ArrayResize(list, 28); for(int i = 0; i < 28; i++) list[i] = PAIRS28[i]; }
+   if(InpSymbols == "" && R.personal) { n = 9; ArrayResize(list, 9); for(int i = 0; i < 9; i++) list[i] = PAIRS9[i]; }
+   else if(InpSymbols == "") { n = 28; ArrayResize(list, 28); for(int i = 0; i < 28; i++) list[i] = PAIRS28[i]; }
    else
      {
       string s = InpSymbols; StringReplace(s, " ", ""); StringToUpper(s);
@@ -468,6 +472,14 @@ void EvalOne(const int i)
       if(!gHave[b] || !gHave[q]) return;
       int L = gTide[b] - gTide[q], M = gMonth[b] - gMonth[q], W = gWeek[b] - gWeek[q];
       gP[i].L = L; gP[i].M = M; gP[i].W = W;
+      if(R.personal)
+        {
+         // personal account = the "All 3 agree" tab: tide, month and week all point the same way
+         int d0 = Sgn(L);
+         if(d0 != 0 && Sgn(M) == d0 && Sgn(W) == d0) { gP[i].dir = d0; gP[i].tier = 2; }
+         else gP[i].why = "not all 3 lines agree";
+         return;
+        }
       if(MathAbs(L) < InpMinTideGap) { gP[i].why = "tide gap too small"; return; }
       int d = Sgn(L);
       gP[i].dir = d;
@@ -493,6 +505,12 @@ void RankPairs(const string traded)
          bool better = (y.tier > x.tier) || (y.tier == x.tier && MathAbs(y.L) > MathAbs(x.L));
          if(better) { int t = idx[a]; idx[a] = idx[c]; idx[c] = t; }
         }
+   if(R.personal)
+     {
+      // personal: every pair where all 3 agree, plus any pair with an open trade
+      for(int i = 0; i < ArraySize(gP); i++) if(gP[i].tier == 2 || OpenOn(gP[i].sym) != 0) gP[i].focus = true;
+      return;
+     }
    int want = InpMaxPairs;
    // pairs that already traded today or are open keep their place
    int ex[8]; ArrayInitialize(ex, 0);   // currency leaning of the chosen pairs
@@ -868,8 +886,9 @@ void Work()
       gP[i].lastBar = bt;
       if(!gP[i].focus || gP[i].dir == 0 || gP[i].tier == 0) continue;
       if(OpenOn(gP[i].sym) != 0) continue;              // one trade per pair, never both directions
-      if(OpenCount() >= InpMaxOpen) { gP[i].note = "max open trades"; continue; }
-      if(TooMuchCcy(gP[i])) { gP[i].note = "already enough trades on " + gP[i].base + "/" + gP[i].quote; continue; }
+      int maxOpen = R.personal ? InpMaxOpenPers : InpMaxOpen;
+      if(maxOpen > 0 && OpenCount() >= maxOpen) { gP[i].note = "max open trades"; continue; }
+      if(!R.personal && TooMuchCcy(gP[i])) { gP[i].note = "already enough trades on " + gP[i].base + "/" + gP[i].quote; continue; }
       if(FridayLate()) { gP[i].note = "no new trades late Friday"; continue; }
       if(!SessionOK(gP[i])) { gP[i].note = "outside its sessions"; continue; }
       string blk = BlockedBy(gP[i]);
