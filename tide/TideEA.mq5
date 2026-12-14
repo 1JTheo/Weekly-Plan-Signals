@@ -17,7 +17,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.20"
+#property version   "1.21"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -948,8 +948,11 @@ void Panel()
      {
       Row(r++, "", W);
       Row(r++, "CCY   CB  INV TRADE = TIDE   MONTH  WEEK  CROWD", W);
-      for(int c = 0; c < 8; c++)
+      int ord[8]; for(int k = 0; k < 8; k++) ord[k] = k;          // strongest tide first, like the page's Tide board
+      for(int a = 1; a < 8; a++) { int v = ord[a], z = a - 1; while(z >= 0 && gTide[ord[z]] < gTide[v]) { ord[z + 1] = ord[z]; z--; } ord[z + 1] = v; }
+      for(int k = 0; k < 8; k++)
         {
+         int c = ord[k];
          string parts = gCb[c] == 99 ? "  ?   ?    ? " : PadL(Sg(gCb[c]), 4) + PadL(Sg(gInv[c]), 5) + PadL(Sg(gTr[c]), 6);
          string line = Pad(CCY[c], 4) + parts + "  =" + PadL(Sg(gTide[c]), 5) + PadL(Sg(gMonth[c]), 8) + PadL(Sg(gWeek[c]), 6) + PadL(IntegerToString(gPct[c]), 7);
          Row(r++, line, gTide[c] > 0 ? UP : (gTide[c] < 0 ? DN : G));
