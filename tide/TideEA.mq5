@@ -1,0 +1,916 @@
+//+------------------------------------------------------------------+
+//|                                                     TideEA.mq5   |
+//|  Trades the Market Tide Monitor plan, fully standalone.          |
+//|                                                                  |
+//|  WEEKLY  : the tide (central bank + rates + trade) picks the     |
+//|            pairs and ONE direction per pair. No hedging.         |
+//|  DAILY   : the force lines set the risk level for today:         |
+//|            all 3 agree  -> FULL risk, any entry trigger          |
+//|            tide agrees, week line against -> PULLBACK risk,      |
+//|            pullback/CHoCH entries only                           |
+//|            month line against the tide -> no trades              |
+//|  ENTRY   : CHoCH (default), BOS or pullback on the entry chart.  |
+//|  SAFETY  : built-in prop-firm / personal loss limits, sessions,  |
+//|            news blackouts, weekend rule. Nothing else needed.    |
+//|                                                                  |
+//|  Attach to ONE chart (any symbol). It trades the best pairs from |
+//|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
+//+------------------------------------------------------------------+
+#property copyright "Joseph"
+#property version   "1.00"
+#property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
+#property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
+
+#include <Trade/Trade.mqh>
+
+//--- menus
+enum ENUM_DIRSRC
+  {
+   DIR_PLAN = 0,      // Tide Monitor plan (live)
+   DIR_RANDOM,        // Random direction per pair per week (test baseline)
+   DIR_BUY,           // Buy only (test)
+   DIR_SELL           // Sell only (test)
+  };
+enum ENUM_TRIGGER
+  {
+   TRG_CHOCH = 0,     // CHoCH (change of character)
+   TRG_BOS,           // BOS (break of structure)
+   TRG_PULLBACK,      // Pullback to the 20 EMA
+   TRG_ANY            // Any of the three
+  };
+enum ENUM_PROFILE
+  {
+   PF_FTMO2 = 0,      // FTMO 2-Step
+   PF_FTMO1,          // FTMO 1-Step
+   PF_5ERS_HS,        // The5ers High Stakes
+   PF_FN2,            // FundedNext Stellar 2-Step
+   PF_FN1,            // FundedNext Stellar 1-Step
+   PF_FP2,            // FundingPips 2-Step
+   PF_FP1,            // FundingPips 1-Step
+   PF_PERSONAL,       // My Personal Account
+   PF_CUSTOM          // Custom (use the Custom inputs)
+  };
+enum ENUM_STAGE
+  {
+   ST_1 = 1,          // Phase 1 / Step 1
+   ST_2 = 2,          // Phase 2
+   ST_FUNDED = 9      // Funded
+  };
+enum ENUM_WEEKEND
+  {
+   WE_AUTO = 0,       // Follow the firm's rule
+   WE_YES,            // Always flat before the weekend
+   WE_NO              // Never close for the weekend
+  };
+
+//--- inputs
+input group "Plan"
+input string       InpPlanURL      = "https://raw.githubusercontent.com/1JTheo/Weekly-Plan-Signals/main/tide/tide_plan.txt"; // Plan file address
+input ENUM_DIRSRC  InpDirSource    = DIR_PLAN;  // Where direction comes from
+input int          InpMinTideGap   = 3;         // Minimum tide gap between the two currencies
+input int          InpCrowdExtreme = 10;        // Crowd extreme (pct <= this or >= 100-this) lowers FULL to PULLBACK
+input bool         InpCloseOnFlip  = true;      // Close a trade if the plan flips that pair's direction
+
+input group "Pairs"
+input string       InpSymbols      = "";        // Pairs to consider (empty = all 28 majors/crosses)
+input string       InpSuffix       = "";        // Broker suffix, e.g. .m
+input int          InpMaxPairs     = 3;         // Max pairs per day (best-ranked first)
+input int          InpMaxOpen      = 3;         // Max open trades at once
+input int          InpMaxPerCcy    = 2;         // Max trades leaning the same way on one currency (e.g. 2 x USD long)
+
+input group "Entry"
+input ENUM_TRIGGER InpTrigger      = TRG_CHOCH; // Entry trigger
+input ENUM_TIMEFRAMES InpEntryTF   = PERIOD_M30;// Entry chart
+input int          InpSwingBars    = 2;         // Swing size (bars each side)
+input double       InpRR           = 2.0;       // Take profit, in R
+input double       InpStopBufATR   = 0.2;       // Stop buffer beyond the swing, x ATR
+input double       InpMinStopATR   = 0.5;       // Minimum stop, x ATR
+input double       InpMaxStopATR   = 3.0;       // Skip if the stop is wider than this, x ATR
+input double       InpBreakevenR   = 1.0;       // Move stop to entry at this R (0 = off)
+input double       InpMaxSpreadPct = 15;        // Skip if spread is more than this % of the stop
+
+input group "Account rules"
+input ENUM_PROFILE InpProfile      = PF_PERSONAL; // Which rules to follow
+input ENUM_STAGE   InpStage        = ST_1;       // Challenge phase
+input double       InpAccountSize  = 0;          // Account size (0 = balance when first attached)
+input double       InpBuffer       = 0.5;        // Stop this many % before any loss limit
+input ENUM_WEEKEND InpWeekend      = WE_AUTO;    // Weekend rule
+input int          InpDayResetHour = 0;          // Daily limit resets at this SERVER hour
+
+input group "Risk per trade (%)"
+input double       InpRiskFullProp = 0.5;        // Prop: all 3 lines agree
+input double       InpRiskPullProp = 0.25;       // Prop: pullback-only day
+input double       InpRiskFullPers = 1.0;        // Personal: all 3 lines agree
+input double       InpRiskPullPers = 0.25;       // Personal: pullback-only day
+
+input group "Custom profile"
+input double       InpCustDaily    = 5;          // Custom: daily loss %
+input double       InpCustMax      = 10;         // Custom: max loss %
+input double       InpCustTarget   = 10;         // Custom: profit target % (0 = none)
+
+input group "Timing"
+input bool         InpUseSessions  = true;       // Trade only in the pair's own sessions
+input bool         InpUseCalendar  = true;       // Also block high-impact MT5 calendar news
+input int          InpNewsMinutes  = 15;         // Minutes either side of calendar news
+input int          InpTesterGMT    = 2;          // Server UTC offset (Strategy Tester only)
+
+input group "Other"
+input long         InpMagic        = 262614;     // Magic number (keep unique)
+
+//--- currencies
+string CCY[8] = {"USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD"};
+string PAIRS28[28] = {"EURUSD","GBPUSD","AUDUSD","NZDUSD","USDJPY","USDCHF","USDCAD",
+                      "EURGBP","EURJPY","EURCHF","EURAUD","EURNZD","EURCAD",
+                      "GBPJPY","GBPCHF","GBPAUD","GBPNZD","GBPCAD",
+                      "AUDJPY","AUDCHF","AUDNZD","AUDCAD",
+                      "NZDJPY","NZDCHF","NZDCAD","CADJPY","CADCHF","CHFJPY"};
+
+//--- plan
+struct SBlock { datetime from, to; string ccy, txt; };
+int      gTide[8], gMonth[8], gWeek[8], gPct[8];
+bool     gHave[8];
+SBlock   gBlk[];
+datetime gGenUTC = 0, gValidUTC = 0;
+string   gPlanState = "no plan yet", gNet = "";
+datetime gLastPoll = 0;
+
+//--- pairs
+struct SPair
+  {
+   string sym, base, quote;
+   int    dir;          // +1 buy, -1 sell, 0 none
+   int    tier;         // 2 FULL, 1 PULLBACK, 0 SKIP
+   int    L, M, W;
+   bool   focus;
+   string why;          // reason from the plan check
+   datetime lastBar;
+   string note;
+  };
+SPair gP[];
+
+//--- account rules
+struct SRules { string name; double daily, maxl, target, weekly; bool trailing, dayRefFromStart, weekendFlat, personal; };
+SRules R;
+
+CTrade trade;
+string GP;                       // global-variable prefix
+string gLast = "";
+datetime gNextCal = 0;
+string gNewsCcy = "";            // currencies with news right now, e.g. ",USD,EUR,"
+
+//--- forward declarations
+datetime Iso(string s);
+void LoadRules();
+void UpdateRefs();
+double RoomMoney(string &which);
+bool TargetHit();
+bool ParsePlan(const string txt);
+void SaveCache(const string txt);
+bool LoadFile(const string name, string &txt);
+void Poll();
+bool PlanValid();
+void BuildPairs();
+int RandomDir(const int idx);
+void EvaluatePairs();
+void EvalOne(const int i);
+void RankPairs(const string traded);
+int OpenOn(const string sym);
+int OpenCount();
+string TradedTodaySet();
+double OpenRiskMoney();
+bool TooMuchCcy(const SPair &p);
+void CloseAll(const string why);
+void CloseSymbol(const string sym, const string why);
+void ManageBreakeven();
+bool InSession(const string c, const int h);
+bool SessionOK(const SPair &p);
+string BlockedBy(const SPair &p);
+void RefreshCalendar();
+bool FridayLate();
+bool WeekendClose();
+bool Signal(const string sym, const int dir, int &type, double &stopPrice, double &atr);
+bool TriggerAllowed(const int type, const int tier);
+double RiskPct(const int tier);
+void TryEntry(SPair &p, const int type, double stopPrice, const double atr);
+void LogTrade(const SPair &p, const int type, const double lots, const double e, const double sl, const double tp, const double risk);
+bool Guard();
+void Work();
+void Panel();
+
+//+------------------------------------------------------------------+
+//| helpers                                                          |
+//+------------------------------------------------------------------+
+double GVg(const string k, const double d) { string n = GP + k; return GlobalVariableCheck(n) ? GlobalVariableGet(n) : d; }
+void   GVs(const string k, const double v) { GlobalVariableSet(GP + k, v); }
+void   Note(const string s) { gLast = TimeToString(TimeCurrent(), TIME_MINUTES) + " " + s; Print("[TideEA] ", s); }
+bool   Tester() { return (bool)MQLInfoInteger(MQL_TESTER); }
+datetime UtcNow() { return Tester() ? TimeCurrent() - InpTesterGMT * 3600 : TimeGMT(); }
+int    Ci(const string c) { for(int i = 0; i < 8; i++) if(CCY[i] == c) return i; return -1; }
+int    Sgn(const int v) { return v > 0 ? 1 : (v < 0 ? -1 : 0); }
+string DirTxt(const int d) { return d > 0 ? "BUY" : (d < 0 ? "SELL" : "-"); }
+string TierTxt(const int t) { return t == 2 ? "FULL" : (t == 1 ? "PULLBACK" : "SKIP"); }
+
+datetime Iso(string s)
+  {
+   StringTrimLeft(s); StringTrimRight(s);
+   StringReplace(s, "Z", "");
+   StringReplace(s, "T", " ");
+   StringReplace(s, "-", ".");
+   return StringToTime(s);
+  }
+
+long DayKey(const datetime t)  { return (long)((t - (datetime)(InpDayResetHour * 3600)) / 86400); }
+long WeekKey(const datetime t) { return (DayKey(t) + 3) / 7; }   // weeks start Monday
+
+//+------------------------------------------------------------------+
+//| account rules                                                    |
+//+------------------------------------------------------------------+
+void LoadRules()
+  {
+   bool F = (InpStage == ST_FUNDED);
+   R.name = ""; R.daily = 0; R.maxl = 0; R.target = 0; R.weekly = 0;
+   R.trailing = false; R.dayRefFromStart = false; R.weekendFlat = false; R.personal = false;
+   switch(InpProfile)
+     {
+      case PF_FTMO2:   R.name = "FTMO 2-Step";            R.daily = 5; R.maxl = 10; R.target = F ? 0 : (InpStage == ST_1 ? 10 : 5); break;
+      case PF_FTMO1:   R.name = "FTMO 1-Step";            R.daily = 3; R.maxl = 10; R.target = F ? 0 : 10; break;
+      case PF_5ERS_HS: R.name = "The5ers High Stakes";    R.daily = 5; R.maxl = 10; R.target = F ? 0 : (InpStage == ST_1 ? 8 : 5); R.dayRefFromStart = true; break;
+      case PF_FN2:     R.name = "FundedNext 2-Step";      R.daily = 5; R.maxl = 10; R.target = F ? 0 : (InpStage == ST_1 ? 8 : 5); R.weekendFlat = F; break;
+      case PF_FN1:     R.name = "FundedNext 1-Step";      R.daily = 3; R.maxl = 6;  R.target = F ? 0 : 10; R.weekendFlat = F; break;
+      case PF_FP2:     R.name = "FundingPips 2-Step";     R.daily = 5; R.maxl = 10; R.target = F ? 0 : (InpStage == ST_1 ? 8 : 5); R.dayRefFromStart = true; break;
+      case PF_FP1:     R.name = "FundingPips 1-Step";     R.daily = 3; R.maxl = 6;  R.target = F ? 0 : 10; R.dayRefFromStart = true; break;
+      case PF_PERSONAL:R.name = "My Personal Account";    R.daily = 4; R.weekly = 8; R.maxl = 15; R.trailing = true; R.dayRefFromStart = true; R.personal = true; break;
+      default:         R.name = "Custom";                 R.daily = InpCustDaily; R.maxl = InpCustMax; R.target = F ? 0 : InpCustTarget; break;
+     }
+   if(InpWeekend == WE_YES) R.weekendFlat = true;
+   if(InpWeekend == WE_NO)  R.weekendFlat = false;
+  }
+
+double Size() { return GVg("size", AccountInfoDouble(ACCOUNT_BALANCE)); }
+
+// keeps day / week reference values and the equity peak up to date
+void UpdateRefs()
+  {
+   datetime now = TimeCurrent();
+   double bal = AccountInfoDouble(ACCOUNT_BALANCE), eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   long dk = DayKey(now), wk = WeekKey(now);
+   if((long)GVg("dk", -1) != dk)
+     {
+      GVs("dk", (double)dk);
+      GVs("dayref", MathMax(bal, eq));
+      GVs("daystartbal", bal);
+      if((long)GVg("lockday", -1) != dk) GVs("lockday", -1);
+     }
+   if((long)GVg("wk", -1) != wk) { GVs("wk", (double)wk); GVs("weekref", MathMax(bal, eq)); }
+   if(eq > GVg("peak", 0)) GVs("peak", eq);
+  }
+
+// money still allowed to lose before the NEAREST limit (buffer already taken off)
+double RoomMoney(string &which)
+  {
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY), size = Size();
+   double buf = size * InpBuffer / 100.0;
+   double room = DBL_MAX; which = "";
+   if(R.daily > 0)
+     {
+      double ref   = GVg("dayref", eq);
+      double base  = R.dayRefFromStart ? ref : size;
+      double floor = ref - base * R.daily / 100.0;
+      double r = eq - floor - buf;
+      if(r < room) { room = r; which = "daily"; }
+     }
+   if(R.weekly > 0)
+     {
+      double ref = GVg("weekref", eq);
+      double r = eq - (ref - ref * R.weekly / 100.0) - buf;
+      if(r < room) { room = r; which = "weekly"; }
+     }
+   if(R.maxl > 0)
+     {
+      double floor = R.trailing ? GVg("peak", eq) * (1.0 - R.maxl / 100.0) : size * (1.0 - R.maxl / 100.0);
+      double r = eq - floor - buf;
+      if(r < room) { room = r; which = "max loss"; }
+     }
+   return room;
+  }
+
+bool TargetHit()
+  {
+   if(R.target <= 0) return false;
+   return AccountInfoDouble(ACCOUNT_EQUITY) >= Size() * (1.0 + R.target / 100.0);
+  }
+
+//+------------------------------------------------------------------+
+//| plan file                                                        |
+//+------------------------------------------------------------------+
+bool ParsePlan(const string txt)
+  {
+   string lines[];
+   int n = StringSplit(txt, '\n', lines);
+   bool ver = false, end = false;
+   int tide[8], mo[8], wk[8], pct[8]; bool have[8];
+   for(int c = 0; c < 8; c++) have[c] = false;
+   ArrayInitialize(pct, 50);
+   ArrayInitialize(tide, 0); ArrayInitialize(mo, 0); ArrayInitialize(wk, 0);
+   SBlock blk[]; datetime gen = 0, val = 0;
+   for(int i = 0; i < n; i++)
+     {
+      string l = lines[i]; StringTrimLeft(l); StringTrimRight(l);
+      if(l == "" || StringGetCharacter(l, 0) == '#') continue;
+      int eqp = StringFind(l, "=");
+      if(eqp < 0) continue;
+      string k = StringSubstr(l, 0, eqp), v = StringSubstr(l, eqp + 1);
+      if(k == "version") ver = (v == "1");
+      else if(k == "generated_utc") gen = Iso(v);
+      else if(k == "valid_until_utc") val = Iso(v);
+      else if(k == "end") end = true;
+      else if(k == "ccy")
+        {
+         string f[]; if(StringSplit(v, ',', f) < 5) continue;
+         int c = Ci(f[0]); if(c < 0) continue;
+         tide[c] = (int)StringToInteger(f[1]); mo[c] = (int)StringToInteger(f[2]);
+         wk[c] = (int)StringToInteger(f[3]); pct[c] = (int)StringToInteger(f[4]); have[c] = true;
+        }
+      else if(k == "block")
+        {
+         string f[]; if(StringSplit(v, ',', f) < 3) continue;
+         int b = ArraySize(blk); ArrayResize(blk, b + 1);
+         blk[b].from = Iso(f[0]); blk[b].to = Iso(f[1]); blk[b].ccy = f[2];
+         blk[b].txt = ArraySize(f) > 3 ? f[3] : "";
+        }
+     }
+   if(!ver || !end || gen == 0 || val == 0) return false;
+   for(int c = 0; c < 8; c++) if(!have[c]) return false;
+   for(int c = 0; c < 8; c++) { gTide[c] = tide[c]; gMonth[c] = mo[c]; gWeek[c] = wk[c]; gPct[c] = pct[c]; gHave[c] = true; }
+   ArrayResize(gBlk, ArraySize(blk));
+   for(int b = 0; b < ArraySize(blk); b++) gBlk[b] = blk[b];
+   gGenUTC = gen; gValidUTC = val;
+   return true;
+  }
+
+void SaveCache(const string txt)
+  {
+   int h = FileOpen("TideEA_plan.txt", FILE_WRITE | FILE_TXT | FILE_COMMON | FILE_ANSI);
+   if(h == INVALID_HANDLE) return;
+   FileWriteString(h, txt); FileClose(h);
+  }
+bool LoadFile(const string name, string &txt)
+  {
+   int h = FileOpen(name, FILE_READ | FILE_TXT | FILE_COMMON | FILE_ANSI);
+   if(h == INVALID_HANDLE) return false;
+   txt = "";
+   while(!FileIsEnding(h)) txt += FileReadString(h) + "\n";
+   FileClose(h);
+   return StringLen(txt) > 0;
+  }
+
+void Poll()
+  {
+   gLastPoll = TimeLocal();
+   if(Tester())
+     {
+      string t;
+      if(InpDirSource == DIR_PLAN && LoadFile("tide_plan_test.txt", t) && ParsePlan(t)) gNet = "test plan from Common\\Files\\tide_plan_test.txt";
+      else if(InpDirSource == DIR_PLAN) gNet = "Tester: put tide_plan_test.txt in Common\\Files, or use a test direction";
+      return;
+     }
+   string url = InpPlanURL + (StringFind(InpPlanURL, "?") < 0 ? "?" : "&") + "t=" + IntegerToString((long)TimeLocal());
+   char data[], res[]; string hdr;
+   ResetLastError();
+   int code = WebRequest("GET", url, "", 5000, data, res, hdr);
+   if(code == 200)
+     {
+      string txt = CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8);
+      if(ParsePlan(txt)) { SaveCache(txt); gNet = "plan downloaded " + TimeToString(TimeLocal(), TIME_MINUTES); }
+      else gNet = "plan file is incomplete, keeping the last good one";
+     }
+   else
+     {
+      gNet = (code == -1) ? "WebRequest blocked: add https://raw.githubusercontent.com in Tools > Options > Expert Advisors"
+                          : "plan download failed (HTTP " + IntegerToString(code) + ")";
+      if(gGenUTC == 0) { string c; if(LoadFile("TideEA_plan.txt", c)) ParsePlan(c); }
+     }
+  }
+
+bool PlanValid()
+  {
+   if(InpDirSource != DIR_PLAN) return true;
+   if(gGenUTC == 0) { gPlanState = "no plan yet"; return false; }
+   if(!Tester() && UtcNow() > gValidUTC) { gPlanState = "plan EXPIRED " + TimeToString(gValidUTC) + " UTC - no new trades"; return false; }
+   gPlanState = "plan " + TimeToString(gGenUTC, TIME_DATE | TIME_MINUTES) + " UTC, valid to " + TimeToString(gValidUTC, TIME_DATE | TIME_MINUTES);
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| pairs: direction, tier and ranking                               |
+//+------------------------------------------------------------------+
+void BuildPairs()
+  {
+   string list[];
+   int n;
+   if(InpSymbols == "") { n = 28; ArrayResize(list, 28); for(int i = 0; i < 28; i++) list[i] = PAIRS28[i]; }
+   else
+     {
+      string s = InpSymbols; StringReplace(s, " ", ""); StringToUpper(s);
+      n = StringSplit(s, ',', list);
+     }
+   ArrayResize(gP, 0);
+   for(int i = 0; i < n; i++)
+     {
+      string sym = list[i] + InpSuffix;
+      if(!SymbolSelect(sym, true)) continue;
+      string b = SymbolInfoString(sym, SYMBOL_CURRENCY_BASE), q = SymbolInfoString(sym, SYMBOL_CURRENCY_PROFIT);
+      if(Ci(b) < 0 || Ci(q) < 0) continue;
+      int k = ArraySize(gP); ArrayResize(gP, k + 1);
+      gP[k].sym = sym; gP[k].base = b; gP[k].quote = q;
+      gP[k].dir = 0; gP[k].tier = 0; gP[k].focus = false; gP[k].lastBar = 0; gP[k].note = ""; gP[k].why = "";
+      gP[k].L = 0; gP[k].M = 0; gP[k].W = 0;
+     }
+  }
+
+int RandomDir(const int idx)
+  {
+   long wk = WeekKey(TimeCurrent());
+   MathSrand((uint)(wk * 131 + idx * 17 + 7));
+   return (MathRand() % 2 == 0) ? 1 : -1;
+  }
+
+void EvaluatePairs()
+  {
+   string traded = TradedTodaySet();
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      int oldDir = gP[i].dir, oldTier = gP[i].tier;
+      EvalOne(i);
+      if(gP[i].dir != oldDir || gP[i].tier != oldTier) gP[i].note = "";
+     }
+   RankPairs(traded);
+  }
+
+void EvalOne(const int i)
+  {
+      gP[i].dir = 0; gP[i].tier = 0; gP[i].focus = false; gP[i].why = "";
+      if(InpDirSource == DIR_RANDOM) { gP[i].dir = RandomDir(i); gP[i].tier = 2; gP[i].L = 0; return; }
+      if(InpDirSource == DIR_BUY)    { gP[i].dir = 1;  gP[i].tier = 2; return; }
+      if(InpDirSource == DIR_SELL)   { gP[i].dir = -1; gP[i].tier = 2; return; }
+      int b = Ci(gP[i].base), q = Ci(gP[i].quote);
+      if(!gHave[b] || !gHave[q]) return;
+      int L = gTide[b] - gTide[q], M = gMonth[b] - gMonth[q], W = gWeek[b] - gWeek[q];
+      gP[i].L = L; gP[i].M = M; gP[i].W = W;
+      if(MathAbs(L) < InpMinTideGap) { gP[i].why = "tide gap too small"; return; }
+      int d = Sgn(L);
+      gP[i].dir = d;
+      if(Sgn(M) == d && Sgn(W) == d) gP[i].tier = 2;
+      else if(Sgn(M) != -d)          gP[i].tier = 1;
+      else { gP[i].tier = 0; gP[i].why = "month line against the tide"; return; }
+      // crowd already on our side at an extreme = squeeze risk -> lower FULL to PULLBACK
+      int E = InpCrowdExtreme;
+      bool squeeze = (d > 0) ? (gPct[b] >= 100 - E || gPct[q] <= E) : (gPct[b] <= E || gPct[q] >= 100 - E);
+      if(squeeze && gP[i].tier == 2) { gP[i].tier = 1; gP[i].why = "crowd extreme: pullback only"; }
+  }
+
+void RankPairs(const string traded)
+  {
+   // rank: FULL before PULLBACK, then bigger tide gap; best InpMaxPairs become focus
+   int idx[]; ArrayResize(idx, ArraySize(gP));
+   int m = 0;
+   for(int i = 0; i < ArraySize(gP); i++) if(gP[i].tier > 0) idx[m++] = i;
+   for(int a = 0; a < m; a++)
+      for(int c = a + 1; c < m; c++)
+        {
+         SPair x = gP[idx[a]], y = gP[idx[c]];
+         bool better = (y.tier > x.tier) || (y.tier == x.tier && MathAbs(y.L) > MathAbs(x.L));
+         if(better) { int t = idx[a]; idx[a] = idx[c]; idx[c] = t; }
+        }
+   int want = InpMaxPairs;
+   // pairs that already traded today or are open keep their place
+   int ex[8]; ArrayInitialize(ex, 0);   // currency leaning of the chosen pairs
+   for(int i = 0; i < ArraySize(gP); i++)
+      if(StringFind(traded, "," + gP[i].sym + ",") >= 0 || OpenOn(gP[i].sym) != 0)
+        {
+         gP[i].focus = true; want--;
+         ex[Ci(gP[i].base)] += gP[i].dir; ex[Ci(gP[i].quote)] -= gP[i].dir;
+        }
+   for(int a = 0; a < m && want > 0; a++)
+     {
+      int i = idx[a];
+      if(gP[i].focus) continue;
+      int b = Ci(gP[i].base), q = Ci(gP[i].quote);
+      if(MathAbs(ex[b] + gP[i].dir) > InpMaxPerCcy || MathAbs(ex[q] - gP[i].dir) > InpMaxPerCcy) continue;  // spread the risk
+      gP[i].focus = true; want--;
+      ex[b] += gP[i].dir; ex[q] -= gP[i].dir;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| positions                                                        |
+//+------------------------------------------------------------------+
+int OpenOn(const string sym)   // +1 buy open, -1 sell open, 0 none
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(PositionGetSymbol(i) != sym) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      return PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
+     }
+   return 0;
+  }
+int OpenCount()
+  {
+   int c = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+      if(PositionGetTicket(i) > 0 && PositionGetInteger(POSITION_MAGIC) == InpMagic) c++;
+   return c;
+  }
+// ",EURUSD,GBPJPY," = pairs this EA opened a trade on today
+string TradedTodaySet()
+  {
+   string out = ",";
+   datetime from = (datetime)(DayKey(TimeCurrent()) * 86400 + InpDayResetHour * 3600);
+   if(!HistorySelect(from, TimeCurrent() + 60)) return out;
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = HistoryDealGetTicket(i);
+      if(HistoryDealGetInteger(t, DEAL_MAGIC) != InpMagic) continue;
+      if(HistoryDealGetInteger(t, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
+      string sy = HistoryDealGetString(t, DEAL_SYMBOL);
+      if(StringFind(out, "," + sy + ",") < 0) out += sy + ",";
+     }
+   return out;
+  }
+// money lost if every open trade of this EA hits its stop
+double OpenRiskMoney()
+  {
+   double sum = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      string s = PositionGetString(POSITION_SYMBOL);
+      double op = PositionGetDouble(POSITION_PRICE_OPEN), sl = PositionGetDouble(POSITION_SL), v = PositionGetDouble(POSITION_VOLUME);
+      if(sl <= 0) continue;
+      bool buy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      double p = 0;
+      if(OrderCalcProfit(buy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, s, v, op, sl, p) && p < 0) sum += -p;
+     }
+   return sum;
+  }
+// would a new trade push one currency past InpMaxPerCcy trades in the same direction?
+bool TooMuchCcy(const SPair &p)
+  {
+   int ex[8]; ArrayInitialize(ex, 0);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      string s = PositionGetString(POSITION_SYMBOL);
+      int d = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
+      int b = Ci(SymbolInfoString(s, SYMBOL_CURRENCY_BASE)), q = Ci(SymbolInfoString(s, SYMBOL_CURRENCY_PROFIT));
+      if(b >= 0) ex[b] += d;
+      if(q >= 0) ex[q] -= d;
+     }
+   int b = Ci(p.base), q = Ci(p.quote);
+   return MathAbs(ex[b] + p.dir) > InpMaxPerCcy || MathAbs(ex[q] - p.dir) > InpMaxPerCcy;
+  }
+
+void CloseAll(const string why)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      trade.PositionClose(t);
+     }
+   Note("closed all trades: " + why);
+  }
+void CloseSymbol(const string sym, const string why)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic || PositionGetString(POSITION_SYMBOL) != sym) continue;
+      trade.PositionClose(t);
+      Note(sym + " closed: " + why);
+     }
+  }
+void ManageBreakeven()
+  {
+   if(InpBreakevenR <= 0) return;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      string s = PositionGetString(POSITION_SYMBOL);
+      double op = PositionGetDouble(POSITION_PRICE_OPEN), sl = PositionGetDouble(POSITION_SL), tp = PositionGetDouble(POSITION_TP);
+      if(sl <= 0) continue;
+      bool buy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      if((buy && sl >= op) || (!buy && sl <= op)) continue;           // already at entry or better
+      double r = MathAbs(op - sl);
+      double px = buy ? SymbolInfoDouble(s, SYMBOL_BID) : SymbolInfoDouble(s, SYMBOL_ASK);
+      double gain = buy ? px - op : op - px;
+      if(gain >= InpBreakevenR * r)
+        {
+         double pt = SymbolInfoDouble(s, SYMBOL_POINT);
+         double nsl = NormalizeDouble(buy ? op + pt : op - pt, (int)SymbolInfoInteger(s, SYMBOL_DIGITS));
+         if(trade.PositionModify(t, nsl, tp)) Note(s + " stop moved to entry");
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| time filters                                                     |
+//+------------------------------------------------------------------+
+bool InSession(const string c, const int h)
+  {
+   if(c == "JPY" || c == "AUD" || c == "NZD") return h >= 0 && h < 9;     // Tokyo
+   if(c == "EUR" || c == "GBP" || c == "CHF") return h >= 7 && h < 16;    // London
+   if(c == "USD" || c == "CAD") return h >= 12 && h < 21;                 // New York
+   return false;
+  }
+bool SessionOK(const SPair &p)
+  {
+   if(!InpUseSessions) return true;
+   MqlDateTime u; TimeToStruct(UtcNow(), u);
+   return InSession(p.base, u.hour) || InSession(p.quote, u.hour);
+  }
+string BlockedBy(const SPair &p)
+  {
+   datetime u = UtcNow();
+   for(int b = 0; b < ArraySize(gBlk); b++)
+      if(u >= gBlk[b].from && u <= gBlk[b].to && (gBlk[b].ccy == p.base || gBlk[b].ccy == p.quote || gBlk[b].ccy == "ALL"))
+         return gBlk[b].txt == "" ? gBlk[b].ccy + " event" : gBlk[b].txt;
+   if(StringFind(gNewsCcy, "," + p.base + ",") >= 0 || StringFind(gNewsCcy, "," + p.quote + ",") >= 0) return "calendar news";
+   return "";
+  }
+void RefreshCalendar()
+  {
+   if(!InpUseCalendar || Tester() || TimeCurrent() < gNextCal) return;
+   gNextCal = TimeCurrent() + 60;
+   gNewsCcy = ",";
+   datetime now = TimeTradeServer();
+   for(int c = 0; c < 8; c++)
+     {
+      MqlCalendarValue v[];
+      if(CalendarValueHistory(v, now - InpNewsMinutes * 60, now + InpNewsMinutes * 60, NULL, CCY[c]) <= 0) continue;
+      for(int j = 0; j < ArraySize(v); j++)
+        {
+         MqlCalendarEvent e;
+         if(CalendarEventById(v[j].event_id, e) && e.importance == CALENDAR_IMPORTANCE_HIGH) { gNewsCcy += CCY[c] + ","; break; }
+        }
+     }
+  }
+bool FridayLate()
+  {
+   MqlDateTime u; TimeToStruct(UtcNow(), u);
+   return u.day_of_week == 5 && u.hour >= 18;
+  }
+bool WeekendClose()
+  {
+   MqlDateTime u; TimeToStruct(UtcNow(), u);
+   return u.day_of_week == 5 && u.hour >= 20;
+  }
+
+//+------------------------------------------------------------------+
+//| structure engine (closed bars only)                              |
+//+------------------------------------------------------------------+
+// type: 1 = BOS, 2 = CHoCH, 3 = pullback.  stopPrice = protective swing.
+bool Signal(const string sym, const int dir, int &type, double &stopPrice, double &atr)
+  {
+   int N = 300, n = InpSwingBars;
+   double hi[], lo[], cl[], op[];
+   if(CopyHigh(sym, InpEntryTF, 1, N, hi) < N || CopyLow(sym, InpEntryTF, 1, N, lo) < N ||
+      CopyClose(sym, InpEntryTF, 1, N, cl) < N || CopyOpen(sym, InpEntryTF, 1, N, op) < N) return false;
+   // ATR(14) and EMA(20) on the same closed bars
+   atr = 0;
+   for(int i = N - 14; i < N; i++) atr += MathMax(hi[i], cl[i - 1]) - MathMin(lo[i], cl[i - 1]);
+   atr /= 14.0;
+   double ema[]; ArrayResize(ema, N); ema[0] = cl[0];
+   double k = 2.0 / 21.0;
+   for(int i = 1; i < N; i++) ema[i] = cl[i] * k + ema[i - 1] * (1 - k);
+
+   int trend = 0;
+   double shP = 0, slP = 0; int shI = -1, slI = -1; bool shUsed = true, slUsed = true;
+   int lastType = 0, lastDir = 0; double lastStop = 0;
+   for(int j = 2 * n; j < N; j++)
+     {
+      // swing at j-n is confirmed once bar j has closed
+      int s = j - n; bool isH = true, isL = true;
+      for(int m = 1; m <= n; m++)
+        {
+         if(hi[s] <= hi[s - m] || hi[s] <= hi[s + m]) isH = false;
+         if(lo[s] >= lo[s - m] || lo[s] >= lo[s + m]) isL = false;
+        }
+      if(isH) { shP = hi[s]; shI = s; shUsed = false; }
+      if(isL) { slP = lo[s]; slI = s; slUsed = false; }
+      int evt = 0, edir = 0; double est = 0;
+      if(!shUsed && shI >= 0 && cl[j] > shP)
+        {
+         evt = (trend == -1) ? 2 : 1; edir = 1; shUsed = true; trend = 1;
+         est = lo[shI]; for(int m = shI; m <= j; m++) est = MathMin(est, lo[m]);
+        }
+      else if(!slUsed && slI >= 0 && cl[j] < slP)
+        {
+         evt = (trend == 1) ? 2 : 1; edir = -1; slUsed = true; trend = -1;
+         est = hi[slI]; for(int m = slI; m <= j; m++) est = MathMax(est, hi[m]);
+        }
+      if(j == N - 1) { lastType = evt; lastDir = edir; lastStop = est; }
+     }
+   int jl = N - 1;
+   type = 0;
+   if(lastType > 0 && lastDir == dir) { type = lastType; stopPrice = lastStop; }
+   else if(trend == dir)
+     {
+      // pullback: the bar dipped through the 20 EMA and closed back on the trend side
+      bool pb = (dir > 0) ? (lo[jl] <= ema[jl] && cl[jl] > ema[jl] && cl[jl] > op[jl])
+                          : (hi[jl] >= ema[jl] && cl[jl] < ema[jl] && cl[jl] < op[jl]);
+      if(pb)
+        {
+         type = 3; stopPrice = (dir > 0) ? lo[jl] : hi[jl];
+         for(int m = jl - 4; m <= jl; m++) stopPrice = (dir > 0) ? MathMin(stopPrice, lo[m]) : MathMax(stopPrice, hi[m]);
+        }
+     }
+   return type > 0;
+  }
+
+bool TriggerAllowed(const int type, const int tier)
+  {
+   if(tier == 1 && type == 1) return false;                // pullback day: no BOS chasing
+   if(InpTrigger == TRG_ANY) return true;
+   if(InpTrigger == TRG_CHOCH) return type == 2;
+   if(InpTrigger == TRG_BOS) return type == 1;
+   return type == 3;
+  }
+string TrigName() { return InpTrigger == TRG_CHOCH ? "a CHoCH" : (InpTrigger == TRG_BOS ? "a BOS" : (InpTrigger == TRG_PULLBACK ? "a pullback" : "any trigger")); }
+string TypeTxt(const int t) { return t == 1 ? "BOS" : (t == 2 ? "CHoCH" : "Pullback"); }
+
+//+------------------------------------------------------------------+
+//| entry                                                            |
+//+------------------------------------------------------------------+
+double RiskPct(const int tier)
+  {
+   if(R.personal) return tier == 2 ? InpRiskFullPers : InpRiskPullPers;
+   return tier == 2 ? InpRiskFullProp : InpRiskPullProp;
+  }
+
+void TryEntry(SPair &p, const int type, double stopPrice, const double atr)
+  {
+   string sym = p.sym; int dir = p.dir;
+   int dg = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double ask = SymbolInfoDouble(sym, SYMBOL_ASK), bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   double entry = dir > 0 ? ask : bid;
+   double sl = dir > 0 ? stopPrice - InpStopBufATR * atr : stopPrice + InpStopBufATR * atr;
+   double dist = MathAbs(entry - sl);
+   if((dir > 0 && sl >= entry) || (dir < 0 && sl <= entry)) { p.note = TypeTxt(type) + " skipped: price already past the stop"; return; }
+   if(dist < InpMinStopATR * atr) { dist = InpMinStopATR * atr; sl = dir > 0 ? entry - dist : entry + dist; }
+   if(dist > InpMaxStopATR * atr) { p.note = TypeTxt(type) + " skipped: stop too wide"; Note(sym + " " + p.note); return; }
+   if((ask - bid) > dist * InpMaxSpreadPct / 100.0) { p.note = TypeTxt(type) + " skipped: spread too wide"; Note(sym + " " + p.note); return; }
+   double tp = dir > 0 ? entry + InpRR * dist : entry - InpRR * dist;
+   sl = NormalizeDouble(sl, dg); tp = NormalizeDouble(tp, dg);
+
+   // risk: tier %, cut to the room left before the nearest limit
+   double riskMoney = AccountInfoDouble(ACCOUNT_BALANCE) * RiskPct(p.tier) / 100.0;
+   string which; double room = RoomMoney(which) - OpenRiskMoney();
+   if(room < riskMoney)
+     {
+      if(room < riskMoney * 0.4) { p.note = "skipped: too close to the " + which + " limit"; Note(sym + " " + p.note); return; }
+      riskMoney = room;
+     }
+   double lossPerLot = 0;
+   if(!OrderCalcProfit(dir > 0 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, sym, 1.0, entry, sl, lossPerLot) || lossPerLot >= 0) return;
+   lossPerLot = -lossPerLot;
+   double step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP), vmin = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN), vmax = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double lots = MathFloor(riskMoney / lossPerLot / step) * step;
+   if(lots < vmin) { p.note = "skipped: smallest lot would risk too much"; Note(sym + " " + p.note); return; }
+   lots = MathMin(lots, vmax);
+
+   string cmt = "Tide " + (p.tier == 2 ? "F " : "P ") + TypeTxt(type);
+   bool ok = dir > 0 ? trade.Buy(lots, sym, 0, sl, tp, cmt) : trade.Sell(lots, sym, 0, sl, tp, cmt);
+   if(ok)
+     {
+      p.note = DirTxt(dir) + " " + DoubleToString(lots, 2) + " lots (" + TypeTxt(type) + ", " + TierTxt(p.tier) + ")";
+      Note(sym + " " + p.note);
+      LogTrade(p, type, lots, entry, sl, tp, riskMoney);
+     }
+   else Note(sym + " order failed: " + trade.ResultRetcodeDescription());
+  }
+
+void LogTrade(const SPair &p, const int type, const double lots, const double e, const double sl, const double tp, const double risk)
+  {
+   bool isNew = !FileIsExist("TideEA_log.csv", FILE_COMMON);
+   int h = FileOpen("TideEA_log.csv", FILE_READ | FILE_WRITE | FILE_CSV | FILE_COMMON | FILE_ANSI, ',');
+   if(h == INVALID_HANDLE) return;
+   FileSeek(h, 0, SEEK_END);
+   if(isNew) FileWrite(h, "time", "account", "profile", "symbol", "dir", "tier", "trigger", "tide", "month", "week", "lots", "entry", "sl", "tp", "risk_money", "plan_utc", "source");
+   FileWrite(h, TimeToString(TimeCurrent()), AccountInfoInteger(ACCOUNT_LOGIN), R.name, p.sym, DirTxt(p.dir), TierTxt(p.tier), TypeTxt(type),
+             p.L, p.M, p.W, DoubleToString(lots, 2), DoubleToString(e, 5), DoubleToString(sl, 5), DoubleToString(tp, 5),
+             DoubleToString(risk, 2), TimeToString(gGenUTC), EnumToString(InpDirSource));
+   FileClose(h);
+  }
+
+//+------------------------------------------------------------------+
+//| main loop                                                        |
+//+------------------------------------------------------------------+
+string gLock = "";
+
+bool Guard()
+  {
+   UpdateRefs();
+   long dk = DayKey(TimeCurrent()), wk = WeekKey(TimeCurrent());
+   if(GVg("done", 0) > 0) { gLock = "profit target reached - trading stopped"; return false; }
+   if(GVg("lockmax", 0) > 0) { gLock = "max loss limit reached - trading stopped"; return false; }
+   if((long)GVg("lockday", -1) == dk) { gLock = "daily limit reached - back tomorrow"; return false; }
+   if((long)GVg("lockweek", -1) == wk) { gLock = "weekly limit reached - back next week"; return false; }
+   gLock = "";
+   if(TargetHit()) { CloseAll("profit target reached"); GVs("done", 1); gLock = "profit target reached"; return false; }
+   string which; double room = RoomMoney(which);
+   if(room <= 0)
+     {
+      CloseAll(which + " limit (with buffer) reached");
+      if(which == "daily") GVs("lockday", (double)dk);
+      else if(which == "weekly") GVs("lockweek", (double)wk);
+      else GVs("lockmax", 1);
+      return false;
+     }
+   if(R.weekendFlat && WeekendClose() && OpenCount() > 0) CloseAll("weekend rule");
+   return true;
+  }
+
+void Work()
+  {
+   if(!Guard()) return;
+   ManageBreakeven();
+   if(!Tester() && TimeLocal() - gLastPoll >= 600) Poll();
+   if(!PlanValid()) return;
+   RefreshCalendar();
+   EvaluatePairs();
+
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      int open = OpenOn(gP[i].sym);
+      if(open != 0 && InpCloseOnFlip && InpDirSource == DIR_PLAN && gP[i].dir != 0 && open != gP[i].dir) CloseSymbol(gP[i].sym, "plan direction changed");
+     }
+
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      datetime bt = iTime(gP[i].sym, InpEntryTF, 0);
+      if(bt == 0 || bt == gP[i].lastBar) continue;      // act once per new closed bar
+      gP[i].lastBar = bt;
+      if(!gP[i].focus || gP[i].dir == 0 || gP[i].tier == 0) continue;
+      if(OpenOn(gP[i].sym) != 0) continue;              // one trade per pair, never both directions
+      if(OpenCount() >= InpMaxOpen) { gP[i].note = "max open trades"; continue; }
+      if(TooMuchCcy(gP[i])) { gP[i].note = "already enough trades on " + gP[i].base + "/" + gP[i].quote; continue; }
+      if(FridayLate()) { gP[i].note = "no new trades late Friday"; continue; }
+      if(!SessionOK(gP[i])) { gP[i].note = "outside its sessions"; continue; }
+      string blk = BlockedBy(gP[i]);
+      if(blk != "") { gP[i].note = "blocked: " + blk; continue; }
+      int type; double stp, atr;
+      if(!Signal(gP[i].sym, gP[i].dir, type, stp, atr)) { gP[i].note = "waiting for " + (gP[i].tier == 2 ? TrigName() : "a CHoCH or pullback"); continue; }
+      if(!TriggerAllowed(type, gP[i].tier)) { gP[i].note = TypeTxt(type) + " seen, not the chosen trigger"; continue; }
+      TryEntry(gP[i], type, stp, atr);
+     }
+  }
+
+void Panel()
+  {
+   string which; double room = RoomMoney(which);
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY), size = Size();
+   string s = "TIDE EA  |  " + R.name + "\n";
+   s += (InpDirSource == DIR_PLAN ? gPlanState : "TEST MODE: " + EnumToString(InpDirSource)) + "\n";
+   if(gNet != "") s += gNet + "\n";
+   s += "Equity " + DoubleToString(eq, 2) + "  |  room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "%\n";
+   if(gLock != "") s += ">> " + gLock + "\n";
+   s += "-----------------------------------------------\n";
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      if(!gP[i].focus) continue;
+      s += gP[i].sym + "  " + DirTxt(gP[i].dir) + "  " + TierTxt(gP[i].tier) +
+           "  (tide " + IntegerToString(gP[i].L) + ", month " + IntegerToString(gP[i].M) + ", week " + IntegerToString(gP[i].W) + ")";
+      string msg = gP[i].note != "" ? gP[i].note : gP[i].why;
+      if(msg != "") s += "  - " + msg;
+      s += "\n";
+     }
+   s += "-----------------------------------------------\nLast: " + gLast;
+   Comment(s);
+  }
+
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   GP = "TideEA_" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + "_" + IntegerToString(InpMagic) + "_";
+   if(Tester()) GlobalVariablesDeleteAll(GP);
+   LoadRules();
+   if(InpAccountSize > 0) GVs("size", InpAccountSize);
+   else if(!GlobalVariableCheck(GP + "size")) GVs("size", AccountInfoDouble(ACCOUNT_BALANCE));
+   trade.SetExpertMagicNumber(InpMagic);
+   trade.SetDeviationInPoints(20);
+   BuildPairs();
+   if(ArraySize(gP) == 0) { Alert("TideEA: none of the pairs exist on this broker. Check the suffix setting."); return INIT_FAILED; }
+   Poll();
+   EventSetTimer(1);
+   Note("started: " + R.name + ", " + IntegerToString(ArraySize(gP)) + " pairs watched");
+   return INIT_SUCCEEDED;
+  }
+void OnDeinit(const int reason) { EventKillTimer(); Comment(""); }
+void OnTimer() { if(Tester()) return; Work(); Panel(); }
+void OnTick()  { if(Tester()) { Work(); Panel(); } }
+//+------------------------------------------------------------------+

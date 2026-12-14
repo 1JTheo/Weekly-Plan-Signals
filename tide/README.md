@@ -1,0 +1,54 @@
+# TideEA — the Market Tide Monitor, traded by an EA
+
+Standalone. No Challenge Guardian or other tool needed. Separate from WeeklyPlanEA in this repo.
+
+## How it works
+1. The Tide Monitor scheduled task refreshes the market picture Mon–Fri before each session (00:47, 08:47, 13:47 Tallinn) and writes `tide/tide_plan.txt`.
+2. `TideEA` downloads the plan every 10 minutes. If the plan is older than its `valid_until_utc` (30 hours), it opens nothing new.
+3. **Weekly (tide):** for every pair, tide gap = tide score of base minus quote. Gap of 3 or more = one allowed direction. No hedging.
+4. **Daily (force lines):**
+   - all 3 lines agree → **FULL** risk, the chosen trigger
+   - month line not against the tide, but the week line is → **PULLBACK** risk, CHoCH or pullback entries only (no BOS)
+   - month line against the tide → no trades
+   - crowd at an extreme on our side → FULL is lowered to PULLBACK
+5. **Pairs:** best 3 (FULL first, then biggest gap), never more than 2 trades leaning the same way on one currency.
+6. **Entry:** on the entry chart (M30 default), closed bars only. CHoCH = first break against the current structure; BOS = break with it; pullback = dip through the 20 EMA that closes back with the trend. Stop beyond the swing that made the break (+0.2 ATR), target 2R, stop to entry at 1R.
+
+## Risk per trade
+| Account | All 3 agree | Pullback day |
+|---|---|---|
+| Prop challenge | 0.5% | 0.25% |
+| My Personal Account | 1.0% | 0.25% |
+
+Risk is cut automatically if it would bring the account within 0.5% of any loss limit.
+
+## Built-in account rules
+| Profile | Daily | Max | Target P1/P2 | Weekend |
+|---|---|---|---|---|
+| FTMO 2-Step | 5% of size | 10% | 10 / 5 | – |
+| FTMO 1-Step | 3% | 10% | 10 | – |
+| The5ers High Stakes | 5% of day start | 10% | 8 / 5 | – |
+| FundedNext 2-Step | 5% | 10% | 8 / 5 | flat when funded |
+| FundedNext 1-Step | 3% | 6% | 10 | flat when funded |
+| FundingPips 2-Step | 5% of day start | 10% | 8 / 5 | – |
+| FundingPips 1-Step | 3% of day start | 6% | 10 | – |
+| My Personal Account | 4% of day start, weekly 8% | 15% trailing from peak | – | – |
+| Custom | inputs | inputs | inputs | – |
+
+At a limit it closes its trades and stops until the next day / week (or for good at max loss or target).
+Check the numbers against your firm's dashboard; firms change rules.
+
+## Install
+1. Copy `TideEA.mq5` to `MQL5/Experts/`, compile in MetaEditor (F7), send any errors to Claude.
+2. Tools → Options → Expert Advisors: allow algo trading and WebRequest for `https://raw.githubusercontent.com`.
+3. Attach to ONE chart (any symbol). Pick the profile and phase. Set the suffix if your broker uses one.
+
+## Testing honestly
+The plan has no history, so it can't be backtested. In the Strategy Tester use **Random direction** to measure the entry trigger alone,
+or copy a plan to `Common\Files\tide_plan_test.txt`. Live: run on demo for 8–12 weeks; every trade is logged to `Common\Files\TideEA_log.csv`.
+Compare against a second demo copy set to **Random direction** with a different magic number. If the plan doesn't beat random, it is not an edge.
+
+## Files
+- `TideEA.mq5` — the EA
+- `tide_plan.txt` — the current plan (written by the scheduled task)
+- `make_tide_plan.py` — builds and checks the plan from the Tide Monitor snapshot
