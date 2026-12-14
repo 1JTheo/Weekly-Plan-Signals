@@ -17,7 +17,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.00"
+#property version   "1.10"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -116,6 +116,7 @@ input int          InpTesterGMT    = 2;          // Server UTC offset (Strategy 
 
 input group "Other"
 input long         InpMagic        = 262614;     // Magic number (keep unique)
+input bool         InpShowPanel    = true;       // Show the plan dashboard on the chart
 
 //--- currencies
 string CCY[8] = {"USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD"};
@@ -127,7 +128,9 @@ string PAIRS28[28] = {"EURUSD","GBPUSD","AUDUSD","NZDUSD","USDJPY","USDCHF","USD
 
 //--- plan
 struct SBlock { datetime from, to; string ccy, txt; };
-int      gTide[8], gMonth[8], gWeek[8], gPct[8];
+int      gTide[8], gMonth[8], gWeek[8], gPct[8], gCb[8], gInv[8], gTr[8];
+string   gAsOf = "";
+datetime gGotAt = 0;
 bool     gHave[8];
 SBlock   gBlk[];
 datetime gGenUTC = 0, gValidUTC = 0;
@@ -308,7 +311,8 @@ bool ParsePlan(const string txt)
    string lines[];
    int n = StringSplit(txt, '\n', lines);
    bool ver = false, end = false;
-   int tide[8], mo[8], wk[8], pct[8]; bool have[8];
+   int tide[8], mo[8], wk[8], pct[8], cb[8], inv[8], tr[8]; bool have[8]; string asof = "";
+   ArrayInitialize(cb, 99); ArrayInitialize(inv, 99); ArrayInitialize(tr, 99);
    for(int c = 0; c < 8; c++) have[c] = false;
    ArrayInitialize(pct, 50);
    ArrayInitialize(tide, 0); ArrayInitialize(mo, 0); ArrayInitialize(wk, 0);
@@ -324,12 +328,14 @@ bool ParsePlan(const string txt)
       else if(k == "generated_utc") gen = Iso(v);
       else if(k == "valid_until_utc") val = Iso(v);
       else if(k == "end") end = true;
+      else if(k == "as_of") asof = v;
       else if(k == "ccy")
         {
          string f[]; if(StringSplit(v, ',', f) < 5) continue;
          int c = Ci(f[0]); if(c < 0) continue;
          tide[c] = (int)StringToInteger(f[1]); mo[c] = (int)StringToInteger(f[2]);
          wk[c] = (int)StringToInteger(f[3]); pct[c] = (int)StringToInteger(f[4]); have[c] = true;
+         if(ArraySize(f) >= 8) { cb[c] = (int)StringToInteger(f[5]); inv[c] = (int)StringToInteger(f[6]); tr[c] = (int)StringToInteger(f[7]); }
         }
       else if(k == "block")
         {
@@ -341,7 +347,12 @@ bool ParsePlan(const string txt)
      }
    if(!ver || !end || gen == 0 || val == 0) return false;
    for(int c = 0; c < 8; c++) if(!have[c]) return false;
-   for(int c = 0; c < 8; c++) { gTide[c] = tide[c]; gMonth[c] = mo[c]; gWeek[c] = wk[c]; gPct[c] = pct[c]; gHave[c] = true; }
+   for(int c = 0; c < 8; c++)
+     {
+      gTide[c] = tide[c]; gMonth[c] = mo[c]; gWeek[c] = wk[c]; gPct[c] = pct[c]; gHave[c] = true;
+      gCb[c] = cb[c]; gInv[c] = inv[c]; gTr[c] = tr[c];
+     }
+   gAsOf = asof;
    ArrayResize(gBlk, ArraySize(blk));
    for(int b = 0; b < ArraySize(blk); b++) gBlk[b] = blk[b];
    gGenUTC = gen; gValidUTC = val;
@@ -381,7 +392,7 @@ void Poll()
    if(code == 200)
      {
       string txt = CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8);
-      if(ParsePlan(txt)) { SaveCache(txt); gNet = "plan downloaded " + TimeToString(TimeLocal(), TIME_MINUTES); }
+      if(ParsePlan(txt)) { SaveCache(txt); gGotAt = TimeLocal(); gNet = "downloaded " + TimeToString(TimeLocal(), TIME_MINUTES) + " (your PC time)"; }
       else gNet = "plan file is incomplete, keeping the last good one";
      }
    else
@@ -870,27 +881,107 @@ void Work()
      }
   }
 
+//--- chart dashboard: shows exactly what came from the Tide Monitor, and the maths behind every pick
+#define PNL "TideEA_"
+int gRows = 0;
+
+string Pad(string t, const int w) { while(StringLen(t) < w) t += " "; return t; }
+string PadL(string t, const int w) { while(StringLen(t) < w) t = " " + t; return t; }
+string Sg(const int v) { return v > 0 ? "+" + IntegerToString(v) : IntegerToString(v); }
+
+void Row(const int r, const string t, const color c)
+  {
+   string n = PNL + "r" + IntegerToString(r);
+   if(ObjectFind(0, n) < 0)
+     {
+      ObjectCreate(0, n, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, n, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, n, OBJPROP_XDISTANCE, 14);
+      ObjectSetInteger(0, n, OBJPROP_YDISTANCE, 26 + r * 15);
+      ObjectSetString(0, n, OBJPROP_FONT, "Consolas");
+      ObjectSetInteger(0, n, OBJPROP_FONTSIZE, 9);
+      ObjectSetInteger(0, n, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, n, OBJPROP_HIDDEN, true);
+     }
+   ObjectSetString(0, n, OBJPROP_TEXT, StringSubstr(t, 0, 63));
+   ObjectSetInteger(0, n, OBJPROP_COLOR, c);
+  }
+
 void Panel()
   {
+   if(!InpShowPanel) return;
+   color W = clrWhite, G = C'150,160,170', UP = C'90,200,255', DN = C'255,130,100', Y = C'255,210,90';
+   int r = 0;
    string which; double room = RoomMoney(which);
-   double eq = AccountInfoDouble(ACCOUNT_EQUITY), size = Size();
-   string s = "TIDE EA  |  " + R.name + "\n";
-   s += (InpDirSource == DIR_PLAN ? gPlanState : "TEST MODE: " + EnumToString(InpDirSource)) + "\n";
-   if(gNet != "") s += gNet + "\n";
-   s += "Equity " + DoubleToString(eq, 2) + "  |  room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "%\n";
-   if(gLock != "") s += ">> " + gLock + "\n";
-   s += "-----------------------------------------------\n";
+   double size = Size();
+   Row(r++, "TIDE EA  |  " + R.name, W);
+   if(InpDirSource != DIR_PLAN) Row(r++, "TEST MODE: " + EnumToString(InpDirSource), Y);
+   else
+     {
+      Row(r++, "Tide Monitor snapshot: " + (gAsOf == "" ? "(none yet)" : gAsOf), Y);
+      Row(r++, "Plan valid to " + TimeToString(gValidUTC, TIME_DATE | TIME_MINUTES) + " UTC", PlanValid() ? G : DN);
+      if(gNet != "") Row(r++, gNet, G);
+     }
+   Row(r++, "Room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "% of account", G);
+   if(gLock != "") Row(r++, ">> " + gLock, DN);
+
+   if(InpDirSource == DIR_PLAN && gGenUTC > 0)
+     {
+      Row(r++, "", W);
+      Row(r++, "CCY   CB  INV TRADE = TIDE   MONTH  WEEK  CROWD", W);
+      for(int c = 0; c < 8; c++)
+        {
+         string parts = gCb[c] == 99 ? "  ?   ?    ? " : PadL(Sg(gCb[c]), 4) + PadL(Sg(gInv[c]), 5) + PadL(Sg(gTr[c]), 6);
+         string line = Pad(CCY[c], 4) + parts + "  =" + PadL(Sg(gTide[c]), 5) + PadL(Sg(gMonth[c]), 8) + PadL(Sg(gWeek[c]), 6) + PadL(IntegerToString(gPct[c]), 7);
+         Row(r++, line, gTide[c] > 0 ? UP : (gTide[c] < 0 ? DN : G));
+        }
+     }
+
+   Row(r++, "", W);
+   Row(r++, "PAIR     TIDE GAP          MONTH WEEK  PLAN", W);
    for(int i = 0; i < ArraySize(gP); i++)
      {
       if(!gP[i].focus) continue;
-      s += gP[i].sym + "  " + DirTxt(gP[i].dir) + "  " + TierTxt(gP[i].tier) +
-           "  (tide " + IntegerToString(gP[i].L) + ", month " + IntegerToString(gP[i].M) + ", week " + IntegerToString(gP[i].W) + ")";
+      int b = Ci(gP[i].base), q = Ci(gP[i].quote);
+      string gap = InpDirSource == DIR_PLAN ? Sg(gTide[b]) + " - (" + Sg(gTide[q]) + ") = " + Sg(gP[i].L) : "test";
+      Row(r++, Pad(gP[i].sym, 9) + Pad(gap, 18) + PadL(Sg(gP[i].M), 5) + PadL(Sg(gP[i].W), 5) + "  " + DirTxt(gP[i].dir) + " " + TierTxt(gP[i].tier),
+          gP[i].dir > 0 ? UP : DN);
       string msg = gP[i].note != "" ? gP[i].note : gP[i].why;
-      if(msg != "") s += "  - " + msg;
-      s += "\n";
+      if(msg != "") Row(r++, "   " + msg, G);
      }
-   s += "-----------------------------------------------\nLast: " + gLast;
-   Comment(s);
+   // next no-trade window
+   datetime u = UtcNow(); int nb = -1;
+   for(int k = 0; k < ArraySize(gBlk); k++) if(gBlk[k].to >= u && (nb < 0 || gBlk[k].from < gBlk[nb].from)) nb = k;
+   if(nb >= 0)
+     {
+      Row(r++, "", W);
+      Row(r++, "Next block: " + gBlk[nb].ccy + " " + gBlk[nb].txt, Y);
+      Row(r++, "   " + TimeToString(gBlk[nb].from, TIME_DATE | TIME_MINUTES) + " to " + TimeToString(gBlk[nb].to, TIME_MINUTES) + " UTC", G);
+     }
+   Row(r++, "", W);
+   Row(r++, "Last: " + gLast, G);
+
+   for(int k = r; k < gRows; k++) ObjectDelete(0, PNL + "r" + IntegerToString(k));
+   gRows = r;
+   ObjectSetInteger(0, PNL + "bg", OBJPROP_YSIZE, 36 + r * 15);
+   ChartRedraw();
+  }
+
+void PanelBg()
+  {
+   if(!InpShowPanel) return;
+   string n = PNL + "bg";       // created BEFORE the text, or MT5 draws it on top of the text
+   ObjectCreate(0, n, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, n, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, n, OBJPROP_XDISTANCE, 4);
+   ObjectSetInteger(0, n, OBJPROP_YDISTANCE, 18);
+   ObjectSetInteger(0, n, OBJPROP_XSIZE, 470);
+   ObjectSetInteger(0, n, OBJPROP_YSIZE, 300);
+   ObjectSetInteger(0, n, OBJPROP_BGCOLOR, C'20,28,36');
+   ObjectSetInteger(0, n, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, n, OBJPROP_COLOR, C'60,75,90');
+   ObjectSetInteger(0, n, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, n, OBJPROP_HIDDEN, true);
   }
 
 //+------------------------------------------------------------------+
@@ -905,12 +996,14 @@ int OnInit()
    trade.SetDeviationInPoints(20);
    BuildPairs();
    if(ArraySize(gP) == 0) { Alert("TideEA: none of the pairs exist on this broker. Check the suffix setting."); return INIT_FAILED; }
+   ObjectsDeleteAll(0, PNL);
+   PanelBg();
    Poll();
    EventSetTimer(1);
    Note("started: " + R.name + ", " + IntegerToString(ArraySize(gP)) + " pairs watched");
    return INIT_SUCCEEDED;
   }
-void OnDeinit(const int reason) { EventKillTimer(); Comment(""); }
+void OnDeinit(const int reason) { EventKillTimer(); ObjectsDeleteAll(0, PNL); }
 void OnTimer() { if(Tester()) return; Work(); Panel(); }
 void OnTick()  { if(Tester()) { Work(); Panel(); } }
 //+------------------------------------------------------------------+

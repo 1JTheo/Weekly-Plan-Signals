@@ -39,12 +39,15 @@ def build(snap):
     missing = [c for c in CCY if c not in cur]
     if missing:
         raise SystemExit("missing currencies: " + ",".join(missing))
+    as_of = re.sub(r"[\n=]", " ", str(d.get("asOf", ""))).strip()[:60]
     lines = ["version=1", "generated_utc=" + iso(gen), "valid_until_utc=" + iso(gen + timedelta(hours=VALID_HOURS)),
-             "# ccy=CODE,tide(cb+inv+tr),month,week,crowd_pct"]
+             "as_of=" + as_of,
+             "# ccy=CODE,tide(cb+inv+tr),month,week,crowd_pct,cb,inv,tr"]
     for c in CCY:
         x = cur[c]
         tide = clamp(x["cb"], -2, 2) + clamp(x["inv"], -2, 2) + clamp(x["tr"], -1, 1)
-        lines.append("ccy=%s,%d,%d,%d,%d" % (c, tide, clamp(x["mo"], -2, 2), clamp(x["wk"], -2, 2), clamp(x.get("pct", 50), 0, 100)))
+        lines.append("ccy=%s,%d,%d,%d,%d,%d,%d,%d" % (c, tide, clamp(x["mo"], -2, 2), clamp(x["wk"], -2, 2), clamp(x.get("pct", 50), 0, 100),
+                                                     clamp(x["cb"], -2, 2), clamp(x["inv"], -2, 2), clamp(x["tr"], -1, 1)))
     lines.append("# block=from_utc,to_utc,CCY,event")
     for b in d.get("blocks", []):
         f, t = parse_iso(b["from_utc"]), parse_iso(b["to_utc"])
@@ -70,11 +73,13 @@ def check(txt):
     seen = set()
     for l in ccys:
         f = l[4:].split(",")
-        if len(f) != 5 or f[0] not in CCY:
+        if len(f) not in (5, 8) or f[0] not in CCY:
             errs.append("bad ccy line: " + l); continue
         seen.add(f[0])
         try:
-            t, m, w, p = map(int, f[1:])
+            t, m, w, p = map(int, f[1:5])
+            if len(f) == 8 and sum(map(int, f[5:8])) != t:
+                errs.append("tide is not cb+inv+tr: " + l)
             if not (-5 <= t <= 5 and -2 <= m <= 2 and -2 <= w <= 2 and 0 <= p <= 100):
                 errs.append("value out of range: " + l)
         except ValueError:
