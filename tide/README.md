@@ -12,7 +12,7 @@ Standalone. No Challenge Guardian or other tool needed. Separate from WeeklyPlan
    - month line against the tide → no trades
    - crowd at an extreme on our side → FULL is lowered to PULLBACK
 5. **Pairs (prop accounts):** best 3 (FULL first, then biggest gap), never more than 2 trades leaning the same way on one currency.
-   **Pairs (My Personal Account):** every pair in the Tide Monitor's Force lines "All 3 agree" tab (USDCHF, USDJPY, GBPUSD, EURUSD, AUDUSD, NZDUSD, USDCAD, AUDNZD, EURGBP when tide, month and week all point the same way). Full risk only, no pullback days, no currency limit, no pair limit. The loss limits still cap how much can be open at once.
+   **Pairs (My Personal Account):** every pair in the Tide Monitor's Force lines "All 3 agree" tab (any of the 28 majors and crosses where tide, month and week all point the same way). Full risk only, no pullback days, no currency limit, no pair limit. The loss limits still cap how much can be open at once.
 6. **Entry:** on the entry chart (M30 default), closed bars only. CHoCH = first break against the current structure; BOS = break with it; pullback = dip through the 20 EMA that closes back with the trend. Stop beyond the swing that made the break (+0.2 ATR), target 2R, stop to entry at 1R.
 
 ## Risk per trade

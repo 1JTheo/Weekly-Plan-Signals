@@ -17,7 +17,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.21"
+#property version   "1.30"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -121,8 +121,6 @@ input bool         InpShowPanel    = true;       // Show the plan dashboard on t
 
 //--- currencies
 string CCY[8] = {"USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD"};
-// the 9 pairs on the Tide Monitor "All 3 agree" tab (personal account trades only these)
-string PAIRS9[9] = {"USDCHF","USDJPY","GBPUSD","EURUSD","AUDUSD","NZDUSD","USDCAD","AUDNZD","EURGBP"};
 string PAIRS28[28] = {"EURUSD","GBPUSD","AUDUSD","NZDUSD","USDJPY","USDCHF","USDCAD",
                       "EURGBP","EURJPY","EURCHF","EURAUD","EURNZD","EURCAD",
                       "GBPJPY","GBPCHF","GBPAUD","GBPNZD","GBPCAD",
@@ -422,8 +420,7 @@ void BuildPairs()
   {
    string list[];
    int n;
-   if(InpSymbols == "" && R.personal) { n = 9; ArrayResize(list, 9); for(int i = 0; i < 9; i++) list[i] = PAIRS9[i]; }
-   else if(InpSymbols == "") { n = 28; ArrayResize(list, 28); for(int i = 0; i < 28; i++) list[i] = PAIRS28[i]; }
+   if(InpSymbols == "") { n = 28; ArrayResize(list, 28); for(int i = 0; i < 28; i++) list[i] = PAIRS28[i]; }
    else
      {
       string s = InpSymbols; StringReplace(s, " ", ""); StringToUpper(s);
@@ -474,7 +471,7 @@ void EvalOne(const int i)
       gP[i].L = L; gP[i].M = M; gP[i].W = W;
       if(R.personal)
         {
-         // personal account = the "All 3 agree" tab: tide, month and week all point the same way
+         // personal account = the Tide Monitor "All 3 agree" tab (all 28 pairs): tide, month and week all point the same way
          int d0 = Sgn(L);
          if(d0 != 0 && Sgn(M) == d0 && Sgn(W) == d0) { gP[i].dir = d0; gP[i].tier = 2; }
          else gP[i].why = "not all 3 lines agree";
