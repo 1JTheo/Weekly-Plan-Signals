@@ -10,6 +10,9 @@
 //|            pullback/CHoCH entries only                           |
 //|            month line against the tide -> no trades              |
 //|  ENTRY   : CHoCH (default), BOS or pullback on the entry chart.  |
+//|  WEEK    : once a pair's week move is used up (EA measure or the |
+//|            Tide Monitor's pause line) it is left alone until     |
+//|            next week. Never trades the move back.                |
 //|  SAFETY  : built-in prop-firm / personal loss limits, sessions,  |
 //|            news blackouts, weekend rule. Nothing else needed.    |
 //|                                                                  |
@@ -17,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.30"
+#property version   "1.40"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -62,6 +65,12 @@ enum ENUM_WEEKEND
    WE_YES,            // Always flat before the weekend
    WE_NO              // Never close for the weekend
   };
+enum ENUM_EXHAUST
+  {
+   EX_OFF = 0,        // Off (no exhaustion lock)
+   EX_EA,             // EA lock: how far the pair moved this week
+   EX_TIDE            // Tide Monitor pause lines
+  };
 
 //--- inputs
 input group "Plan"
@@ -89,6 +98,13 @@ input double       InpMinStopATR   = 0.5;       // Minimum stop, x ATR
 input double       InpMaxStopATR   = 3.0;       // Skip if the stop is wider than this, x ATR
 input double       InpBreakevenR   = 1.0;       // Move stop to entry at this R (0 = off)
 input double       InpMaxSpreadPct = 15;        // Skip if spread is more than this % of the stop
+
+input group "Week move used up (exhaustion lock)"
+input ENUM_EXHAUST InpExhaust      = EX_EA;     // Who decides the week's move is done (one at a time)
+input double       InpSlowADR      = 2.0;       // EA lock: half risk once the week moved this many average days (0 = off)
+input double       InpLockADR      = 2.5;       // EA lock: lock the pair for the week at this many average days
+input int          InpADRDays      = 20;        // EA lock: days in the average daily range
+input int          InpLossLock     = 2;         // EA lock: lock after this many losses in a row this week (0 = off)
 
 input group "Account rules"
 input ENUM_PROFILE InpProfile      = PF_PERSONAL; // Which rules to follow
@@ -137,6 +153,9 @@ SBlock   gBlk[];
 datetime gGenUTC = 0, gValidUTC = 0;
 string   gPlanState = "no plan yet", gNet = "";
 datetime gLastPoll = 0;
+string   gPause = ",";             // ",NZDUSD,AUDUSD," = pairs the Tide Monitor says are done for the week
+string   gPauseWhy[];              // "NZDUSD|reason" for the panel and log
+datetime gNextLockChk = 0;
 
 //--- pairs
 struct SPair
@@ -149,6 +168,8 @@ struct SPair
    string why;          // reason from the plan check
    datetime lastBar;
    string note;
+   double move;         // this week's move in the plan direction, in average days (EA lock)
+   string lockWhy;      // why the pair is locked for the week ("" = not locked)
   };
 SPair gP[];
 
@@ -186,6 +207,9 @@ bool TooMuchCcy(const SPair &p);
 void CloseAll(const string why);
 void CloseSymbol(const string sym, const string why);
 void ManageBreakeven();
+double WeekMoveADR(const string sym, const int dir);
+bool CheckPairLock(const int i);
+void CheckLocks();
 bool InSession(const string c, const int h);
 bool SessionOK(const SPair &p);
 string BlockedBy(const SPair &p);
@@ -318,6 +342,7 @@ bool ParsePlan(const string txt)
    ArrayInitialize(pct, 50);
    ArrayInitialize(tide, 0); ArrayInitialize(mo, 0); ArrayInitialize(wk, 0);
    SBlock blk[]; datetime gen = 0, val = 0;
+   string pause = ","; string pwhy[];
    for(int i = 0; i < n; i++)
      {
       string l = lines[i]; StringTrimLeft(l); StringTrimRight(l);
@@ -345,6 +370,16 @@ bool ParsePlan(const string txt)
          blk[b].from = Iso(f[0]); blk[b].to = Iso(f[1]); blk[b].ccy = f[2];
          blk[b].txt = ArraySize(f) > 3 ? f[3] : "";
         }
+      else if(k == "pause")
+        {
+         // pause=NZDUSD,reason  -> the Tide Monitor thinks this pair's week move is done
+         string f[]; if(StringSplit(v, ',', f) < 1) continue;
+         string pr = f[0]; StringTrimLeft(pr); StringTrimRight(pr); StringToUpper(pr); StringReplace(pr, "/", "");
+         if(StringLen(pr) != 6 || Ci(StringSubstr(pr, 0, 3)) < 0 || Ci(StringSubstr(pr, 3, 3)) < 0) continue;
+         if(StringFind(pause, "," + pr + ",") < 0) pause += pr + ",";
+         int w = ArraySize(pwhy); ArrayResize(pwhy, w + 1);
+         pwhy[w] = pr + "|" + (ArraySize(f) > 1 ? f[1] : "");
+        }
      }
    if(!ver || !end || gen == 0 || val == 0) return false;
    for(int c = 0; c < 8; c++) if(!have[c]) return false;
@@ -356,6 +391,9 @@ bool ParsePlan(const string txt)
    gAsOf = asof;
    ArrayResize(gBlk, ArraySize(blk));
    for(int b = 0; b < ArraySize(blk); b++) gBlk[b] = blk[b];
+   gPause = pause;
+   ArrayResize(gPauseWhy, ArraySize(pwhy));
+   for(int w = 0; w < ArraySize(pwhy); w++) gPauseWhy[w] = pwhy[w];
    gGenUTC = gen; gValidUTC = val;
    return true;
   }
@@ -437,6 +475,7 @@ void BuildPairs()
       gP[k].sym = sym; gP[k].base = b; gP[k].quote = q;
       gP[k].dir = 0; gP[k].tier = 0; gP[k].focus = false; gP[k].lastBar = 0; gP[k].note = ""; gP[k].why = "";
       gP[k].L = 0; gP[k].M = 0; gP[k].W = 0;
+      gP[k].move = 0; gP[k].lockWhy = "";
      }
   }
 
@@ -454,8 +493,9 @@ void EvaluatePairs()
      {
       int oldDir = gP[i].dir, oldTier = gP[i].tier;
       EvalOne(i);
-      if(gP[i].dir != oldDir || gP[i].tier != oldTier) gP[i].note = "";
+      if(gP[i].dir != oldDir || gP[i].tier != oldTier) { gP[i].note = ""; gNextLockChk = 0; }
      }
+   CheckLocks();
    RankPairs(traded);
   }
 
@@ -521,6 +561,7 @@ void RankPairs(const string traded)
      {
       int i = idx[a];
       if(gP[i].focus) continue;
+      if(gP[i].lockWhy != "") continue;                   // week move used up: give the slot to another pair
       int b = Ci(gP[i].base), q = Ci(gP[i].quote);
       if(MathAbs(ex[b] + gP[i].dir) > InpMaxPerCcy || MathAbs(ex[q] - gP[i].dir) > InpMaxPerCcy) continue;  // spread the risk
       gP[i].focus = true; want--;
@@ -641,6 +682,139 @@ void ManageBreakeven()
          if(trade.PositionModify(t, nsl, tp)) Note(s + " stop moved to entry");
         }
      }
+  }
+
+//+------------------------------------------------------------------+
+//| week move used up: lock a pair until next week                   |
+//|  EA lock  : the pair already moved InpLockADR average days in    |
+//|             the plan direction since this week's open (half risk |
+//|             from InpSlowADR), or lost InpLossLock times in a row |
+//|  Tide lock: the plan file has pause=PAIR                         |
+//|  A lock never opens the other direction. Open trades keep their  |
+//|  own stop and target. Locks last until the new week starts.      |
+//+------------------------------------------------------------------+
+string PairKey(const SPair &p) { return p.base + p.quote; }
+
+// how far the pair has moved this week in the plan direction, in average daily ranges (-1 = no data)
+double WeekMoveADR(const string sym, const int dir)
+  {
+   int nd = MathMax(5, InpADRDays);
+   double hi[], lo[];
+   if(CopyHigh(sym, PERIOD_D1, 1, nd, hi) < nd || CopyLow(sym, PERIOD_D1, 1, nd, lo) < nd) return -1;
+   double adr = 0;
+   for(int i = 0; i < nd; i++) adr += hi[i] - lo[i];
+   adr /= nd;
+   double wo = iOpen(sym, PERIOD_W1, 0), wh = iHigh(sym, PERIOD_W1, 0), wl = iLow(sym, PERIOD_W1, 0);
+   if(adr <= 0 || wo <= 0 || wh <= 0 || wl <= 0) return -1;
+   // the furthest point reached this week counts: a move that went 2.5 days and came back is still used up
+   return dir > 0 ? (wh - wo) / adr : (wo - wl) / adr;
+  }
+
+// losses in a row on this pair this week (the newest trades decide; a winner resets the count)
+int LossStreak(const string sym)
+  {
+   datetime from = iTime(sym, PERIOD_W1, 0);
+   if(from == 0 || !HistorySelect(from, TimeCurrent() + 60)) return 0;
+   int streak = 0;
+   int n = HistoryDealsTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong t = HistoryDealGetTicket(i);
+      if(t == 0 || HistoryDealGetInteger(t, DEAL_MAGIC) != InpMagic || HistoryDealGetString(t, DEAL_SYMBOL) != sym) continue;
+      long en = HistoryDealGetInteger(t, DEAL_ENTRY);
+      if(en != DEAL_ENTRY_OUT && en != DEAL_ENTRY_OUT_BY) continue;
+      double pr = HistoryDealGetDouble(t, DEAL_PROFIT);     // before costs, so a breakeven exit is not a loss
+      if(pr < 0) streak++;
+      else if(pr > 0) streak = 0;
+     }
+   return streak;
+  }
+
+bool LockCodeActive(const int code)
+  {
+   if(InpExhaust == EX_EA)   return code == 1 || code == 2;
+   if(InpExhaust == EX_TIDE) return code == 3;
+   return false;
+  }
+
+string PauseReason(const string key)
+  {
+   for(int w = 0; w < ArraySize(gPauseWhy); w++)
+      if(StringFind(gPauseWhy[w], key + "|") == 0) return StringSubstr(gPauseWhy[w], 7);
+   return "";
+  }
+
+string LockText(const SPair &p, const int code)
+  {
+   string key = PairKey(p);
+   if(code == 1) return "week move used (" + DoubleToString(GVg("lv_" + key, 0), 1) + " avg days)";
+   if(code == 2) return IntegerToString((int)GVg("lv_" + key, 0)) + " losses in a row this week";
+   if(code == 3) return "Tide Monitor: week move done";
+   return "";
+  }
+
+void LogLock(const SPair &p, const int code, const double val, const string extra)
+  {
+   bool isNew = !FileIsExist("TideEA_locks.csv", FILE_COMMON);
+   int h = FileOpen("TideEA_locks.csv", FILE_READ | FILE_WRITE | FILE_CSV | FILE_COMMON | FILE_ANSI, ',');
+   if(h == INVALID_HANDLE) return;
+   FileSeek(h, 0, SEEK_END);
+   if(isNew) FileWrite(h, "time", "account", "symbol", "plan_dir", "mode", "reason", "value", "price", "detail", "plan_utc");
+   string why = code == 1 ? "week move used" : (code == 2 ? "losses in a row" : "tide pause");
+   FileWrite(h, TimeToString(TimeCurrent()), AccountInfoInteger(ACCOUNT_LOGIN), p.sym, DirTxt(p.dir), EnumToString(InpExhaust), why,
+             DoubleToString(val, 2), DoubleToString(SymbolInfoDouble(p.sym, SYMBOL_BID), (int)SymbolInfoInteger(p.sym, SYMBOL_DIGITS)),
+             extra, TimeToString(gGenUTC));
+   FileClose(h);
+  }
+
+void LockPair(SPair &p, const int code, const double val, const string extra)
+  {
+   string key = PairKey(p);
+   GVs("lk_" + key, (double)WeekKey(TimeCurrent()));
+   GVs("lr_" + key, code);
+   GVs("lv_" + key, val);
+   p.lockWhy = LockText(p, code);
+   Note(p.sym + " locked for the week: " + p.lockWhy + (extra != "" ? " - " + extra : ""));
+   LogLock(p, code, val, extra);
+  }
+
+// refresh one pair's lock; returns true if it is locked this week
+bool CheckPairLock(const int i)
+  {
+   gP[i].lockWhy = "";
+   if(InpExhaust == EX_OFF) return false;
+   string key = PairKey(gP[i]);
+   long wk = WeekKey(TimeCurrent());
+   int code = (int)GVg("lr_" + key, 0);
+   if((long)GVg("lk_" + key, -1) == wk && LockCodeActive(code))
+     {
+      gP[i].lockWhy = LockText(gP[i], code);
+      if(InpExhaust == EX_EA && gP[i].dir != 0) gP[i].move = WeekMoveADR(gP[i].sym, gP[i].dir);
+      return true;
+     }
+   if(InpExhaust == EX_TIDE)
+     {
+      if(StringFind(gPause, "," + key + ",") >= 0) { LockPair(gP[i], 3, 0, PauseReason(key)); return true; }
+      return false;
+     }
+   // EA lock
+   if(gP[i].dir == 0) { gP[i].move = 0; return false; }
+   double mv = WeekMoveADR(gP[i].sym, gP[i].dir);
+   gP[i].move = mv;
+   if(InpLockADR > 0 && mv >= InpLockADR) { LockPair(gP[i], 1, mv, ""); return true; }
+   if(InpLossLock > 0)
+     {
+      int ls = LossStreak(gP[i].sym);
+      if(ls >= InpLossLock) { LockPair(gP[i], 2, ls, ""); return true; }
+     }
+   return false;
+  }
+
+void CheckLocks()
+  {
+   if(TimeCurrent() < gNextLockChk) return;
+   gNextLockChk = TimeCurrent() + 60;
+   for(int i = 0; i < ArraySize(gP); i++) CheckPairLock(i);
   }
 
 //+------------------------------------------------------------------+
@@ -795,6 +969,8 @@ void TryEntry(SPair &p, const int type, double stopPrice, const double atr)
 
    // risk: tier %, cut to the room left before the nearest limit
    double riskMoney = AccountInfoDouble(ACCOUNT_BALANCE) * RiskPct(p.tier) / 100.0;
+   bool slow = (InpExhaust == EX_EA && InpSlowADR > 0 && p.move >= InpSlowADR);
+   if(slow) riskMoney *= 0.5;                                        // most of the week's move is behind us
    string which; double room = RoomMoney(which) - OpenRiskMoney();
    if(room < riskMoney)
      {
@@ -809,11 +985,11 @@ void TryEntry(SPair &p, const int type, double stopPrice, const double atr)
    if(lots < vmin) { p.note = "skipped: smallest lot would risk too much"; Note(sym + " " + p.note); return; }
    lots = MathMin(lots, vmax);
 
-   string cmt = "Tide " + (p.tier == 2 ? "F " : "P ") + TypeTxt(type);
+   string cmt = "Tide " + (p.tier == 2 ? "F " : "P ") + TypeTxt(type) + (slow ? " half" : "");
    bool ok = dir > 0 ? trade.Buy(lots, sym, 0, sl, tp, cmt) : trade.Sell(lots, sym, 0, sl, tp, cmt);
    if(ok)
      {
-      p.note = DirTxt(dir) + " " + DoubleToString(lots, 2) + " lots (" + TypeTxt(type) + ", " + TierTxt(p.tier) + ")";
+      p.note = DirTxt(dir) + " " + DoubleToString(lots, 2) + " lots (" + TypeTxt(type) + ", " + TierTxt(p.tier) + (slow ? ", half risk" : "") + ")";
       Note(sym + " " + p.note);
       LogTrade(p, type, lots, entry, sl, tp, riskMoney);
      }
@@ -883,6 +1059,7 @@ void Work()
       gP[i].lastBar = bt;
       if(!gP[i].focus || gP[i].dir == 0 || gP[i].tier == 0) continue;
       if(OpenOn(gP[i].sym) != 0) continue;              // one trade per pair, never both directions
+      if(CheckPairLock(i)) { gP[i].note = "locked for the week: " + gP[i].lockWhy; continue; }
       int maxOpen = R.personal ? InpMaxOpenPers : InpMaxOpen;
       if(maxOpen > 0 && OpenCount() >= maxOpen) { gP[i].note = "max open trades"; continue; }
       if(!R.personal && TooMuchCcy(gP[i])) { gP[i].note = "already enough trades on " + gP[i].base + "/" + gP[i].quote; continue; }
@@ -940,6 +1117,15 @@ void Panel()
      }
    Row(r++, "Room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "% of account", G);
    if(gLock != "") Row(r++, ">> " + gLock, DN);
+   if(InpExhaust == EX_EA)
+      Row(r++, "Week lock: EA (half risk " + DoubleToString(InpSlowADR, 1) + ", lock " + DoubleToString(InpLockADR, 1) + " avg days" +
+          (InpLossLock > 0 ? ", " + IntegerToString(InpLossLock) + " losses)" : ")"), G);
+   else if(InpExhaust == EX_TIDE)
+     {
+      string pl = gPause; StringReplace(pl, ",", " "); StringTrimLeft(pl); StringTrimRight(pl);
+      Row(r++, "Week lock: Tide Monitor pauses: " + (pl == "" ? "none" : pl), G);
+     }
+   else Row(r++, "Week lock: OFF", G);
 
    if(InpDirSource == DIR_PLAN && gGenUTC > 0)
      {
@@ -963,10 +1149,11 @@ void Panel()
       if(!gP[i].focus) continue;
       int b = Ci(gP[i].base), q = Ci(gP[i].quote);
       string gap = InpDirSource == DIR_PLAN ? Sg(gTide[b]) + " - (" + Sg(gTide[q]) + ") = " + Sg(gP[i].L) : "test";
-      Row(r++, Pad(gP[i].sym, 9) + Pad(gap, 18) + PadL(Sg(gP[i].M), 5) + PadL(Sg(gP[i].W), 5) + "  " + DirTxt(gP[i].dir) + " " + TierTxt(gP[i].tier),
-          gP[i].dir > 0 ? UP : DN);
-      string msg = gP[i].note != "" ? gP[i].note : gP[i].why;
-      if(msg != "") Row(r++, "   " + msg, G);
+      string wm = (InpExhaust == EX_EA && gP[i].move > 0) ? " wk " + DoubleToString(gP[i].move, 1) : "";
+      Row(r++, Pad(gP[i].sym, 9) + Pad(gap, 18) + PadL(Sg(gP[i].M), 5) + PadL(Sg(gP[i].W), 5) + "  " + DirTxt(gP[i].dir) + " " + TierTxt(gP[i].tier) + wm,
+          gP[i].lockWhy != "" ? G : (gP[i].dir > 0 ? UP : DN));
+      string msg = gP[i].lockWhy != "" ? "LOCKED for the week: " + gP[i].lockWhy : (gP[i].note != "" ? gP[i].note : gP[i].why);
+      if(msg != "") Row(r++, "   " + msg, gP[i].lockWhy != "" ? Y : G);
      }
    // next no-trade window
    datetime u = UtcNow(); int nb = -1;

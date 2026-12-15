@@ -7,7 +7,9 @@ Usage:
 
 snapshot.json is the Tide Monitor's "snap/latest" document: either {"data": {...}} or the data object itself.
 It must contain asOfISO, cur (8 currencies with cb, inv, tr, mo, wk, pct) and optionally
-blocks: [{"from_utc": ISO, "to_utc": ISO, "ccy": "USD", "ev": "Fed decision"}].
+blocks: [{"from_utc": ISO, "to_utc": ISO, "ccy": "USD", "ev": "Fed decision"}]
+and pause: [{"p": "NZD/USD", "why": "week move done"}] (pairs whose move for the week looks finished;
+TideEA obeys these only when its exhaustion setting is "Tide Monitor pause lines").
 """
 import json, sys, re
 from datetime import datetime, timedelta, timezone
@@ -58,6 +60,16 @@ def build(snap):
             continue
         ev = re.sub(r"[,\n=]", " ", str(b.get("ev", ""))).strip()[:60]
         lines.append("block=%s,%s,%s,%s" % (iso(f), iso(t), ccy, ev))
+    lines.append("# pause=PAIR,reason  (the Tide Monitor thinks this pair's move for the week is done)")
+    seen = set()
+    for x in d.get("pause", []) or []:
+        p = x.get("p", "") if isinstance(x, dict) else str(x)
+        p = re.sub(r"[^A-Za-z]", "", p).upper()
+        if len(p) != 6 or p[:3] not in CCY or p[3:] not in CCY or p[:3] == p[3:] or p in seen:
+            continue
+        seen.add(p)
+        why = re.sub(r"[,\n=]", " ", str(x.get("why", "") if isinstance(x, dict) else "")).strip()[:60]
+        lines.append("pause=%s,%s" % (p, why))
     lines.append("end=1")
     return "\n".join(lines) + "\n"
 
@@ -86,6 +98,11 @@ def check(txt):
             errs.append("not a number: " + l)
     if seen != set(CCY):
         errs.append("need all 8 currencies, have " + ",".join(sorted(seen)))
+    for l in ls:
+        if l.startswith("pause="):
+            p = l[6:].split(",")[0]
+            if len(p) != 6 or p[:3] not in CCY or p[3:] not in CCY:
+                errs.append("bad pause line: " + l)
     for k in ("generated_utc=", "valid_until_utc="):
         v = [l for l in ls if l.startswith(k)]
         if len(v) != 1:

@@ -3,7 +3,7 @@
 Standalone. No Challenge Guardian or other tool needed. Separate from WeeklyPlanEA in this repo.
 
 ## How it works
-1. The Tide Monitor scheduled task refreshes the market picture Mon–Fri before each session (00:47, 08:47, 13:47 Tallinn) and writes `tide/tide_plan.txt`.
+1. The Tide Monitor scheduled task refreshes the market picture Mon–Fri (00:47, 08:47, 13:47 and 18:47 Tallinn) and writes `tide/tide_plan.txt`.
 2. `TideEA` downloads the plan every 10 minutes. If the plan is older than its `valid_until_utc` (30 hours), it opens nothing new.
 3. **Weekly (tide):** for every pair, tide gap = tide score of base minus quote. Gap of 3 or more = one allowed direction. No hedging.
 4. **Daily (force lines):**
@@ -14,6 +14,18 @@ Standalone. No Challenge Guardian or other tool needed. Separate from WeeklyPlan
 5. **Pairs (prop accounts):** best 3 (FULL first, then biggest gap), never more than 2 trades leaning the same way on one currency.
    **Pairs (My Personal Account):** every pair in the Tide Monitor's Force lines "All 3 agree" tab (any of the 28 majors and crosses where tide, month and week all point the same way). Full risk only, no pullback days, no currency limit, no pair limit. The loss limits still cap how much can be open at once.
 6. **Entry:** on the entry chart (M30 default), closed bars only. CHoCH = first break against the current structure; BOS = break with it; pullback = dip through the 20 EMA that closes back with the trend. Stop beyond the swing that made the break (+0.2 ATR), target 2R, stop to entry at 1R.
+
+7. **Week move used up (v1.40):** once a pair has given its move for the week, the EA leaves it alone until the new week starts.
+   It never trades the move back the other way (that stays manual), and a lock blocks both directions on that pair for the rest of the week.
+   Open trades keep their own stop, target and breakeven. Pick ONE source in the setting *Who decides the week's move is done*:
+   - **EA lock** (default): measures how far the pair has moved in the plan direction since this week's open, at its furthest point,
+     in average daily ranges (20 days). From **2.0** average days new trades use **half risk**; at **2.5** the pair is locked for the week.
+     Also locks a pair after **2 losses in a row** this week. (A normal week moves about 2–2.5 average days in total.)
+   - **Tide Monitor pause lines:** the scheduled task writes `pause=NZDUSD,reason` when its research says a pair's move for the week is done.
+     The EA locks that pair for the rest of the week, even if a later plan drops the line.
+   - **Off:** no lock (v1.30 behaviour).
+   Every lock is shown on the panel and written to `Common\Files\TideEA_locks.csv` (time, pair, reason, how far it had moved, price).
+   Run each mode for a few weeks and compare: missed continuation vs. losses avoided.
 
 ## Risk per trade
 | Account | All 3 agree | Pullback day |
