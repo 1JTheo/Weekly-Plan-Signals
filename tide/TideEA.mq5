@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.40"
+#property version   "1.50"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -130,6 +130,14 @@ input bool         InpUseSessions  = true;       // Trade only in the pair's own
 input bool         InpUseCalendar  = true;       // Also block high-impact MT5 calendar news
 input int          InpNewsMinutes  = 15;         // Minutes either side of calendar news
 input int          InpTesterGMT    = 2;          // Server UTC offset (Strategy Tester only)
+
+input group "Weekly moves (how far each pair and currency moves in a week)"
+input int          InpMovesWeeks   = 12;         // Weeks in the average
+input bool         InpShowMoves    = true;       // Show the weekly-moves panel on the chart
+input string       InpGitToken     = "";         // GitHub token to send the moves to the Tide Monitor page (empty = chart only)
+input string       InpGitRepo      = "1JTheo/Weekly-Plan-Signals"; // GitHub repo for the moves file
+input string       InpGitPath      = "tide/weekly_moves.json";     // File path in that repo
+input int          InpUploadHours  = 2;          // Send the moves file every this many hours
 
 input group "Other"
 input long         InpMagic        = 262614;     // Magic number (keep unique)
@@ -1190,6 +1198,249 @@ void PanelBg()
    ObjectSetInteger(0, n, OBJPROP_HIDDEN, true);
   }
 
+
+//+------------------------------------------------------------------+
+//| weekly moves: average weekly range and net move per pair and     |
+//| currency over the last N finished weeks, plus this week so far   |
+//+------------------------------------------------------------------+
+struct SMove
+  {
+   bool   ok;
+   double rngP, netP, rngPct, netPct;           // averages (pips / %)
+   double wkRngP, wkNetP, wkRngPct, wkNetPct;    // this week so far (net is signed)
+   double hist[];                                // signed net % per finished week, oldest first
+   double histR[];                               // range % per finished week
+  };
+SMove    gMv[];
+double   gCcyRng[8], gCcyNet[8], gCcyWkRng[8], gCcyWkNet[8];
+bool     gCcyOk[8];
+datetime gMovesAt = 0, gUploadAt = 0, gWeekOpen = 0;
+string   gMovesNet = "";
+int      gRows2 = 0;
+
+double PipSize(const string sym)
+  {
+   int d = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+   return (d == 3 || d == 5) ? pt * 10.0 : pt;
+  }
+
+void ComputeMoves()
+  {
+   int N = MathMax(2, InpMovesWeeks);
+   ArrayResize(gMv, ArraySize(gP));
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      gMv[i].ok = false;
+      MqlRates rt[];
+      int got = CopyRates(gP[i].sym, PERIOD_W1, 0, N + 1, rt);     // oldest first; last = this week
+      if(got < 3) continue;
+      double pip = PipSize(gP[i].sym);
+      int nf = got - 1;                                            // finished weeks
+      ArrayResize(gMv[i].hist, nf); ArrayResize(gMv[i].histR, nf);
+      double sr = 0, sn = 0, srp = 0, snp = 0;
+      for(int k = 0; k < nf; k++)
+        {
+         double o = rt[k].open; if(o <= 0) continue;
+         double rg = rt[k].high - rt[k].low, nt = rt[k].close - rt[k].open;
+         sr += rg / pip; sn += MathAbs(nt) / pip;
+         srp += rg / o * 100.0; snp += MathAbs(nt) / o * 100.0;
+         gMv[i].hist[k] = nt / o * 100.0; gMv[i].histR[k] = rg / o * 100.0;
+        }
+      gMv[i].rngP = sr / nf; gMv[i].netP = sn / nf; gMv[i].rngPct = srp / nf; gMv[i].netPct = snp / nf;
+      MqlRates c = rt[got - 1];
+      gMv[i].wkRngP = (c.high - c.low) / pip; gMv[i].wkNetP = (c.close - c.open) / pip;
+      gMv[i].wkRngPct = c.open > 0 ? (c.high - c.low) / c.open * 100.0 : 0;
+      gMv[i].wkNetPct = c.open > 0 ? (c.close - c.open) / c.open * 100.0 : 0;
+      gWeekOpen = c.time;
+      gMv[i].ok = true;
+     }
+   // currencies: average over every pair that holds the currency, oriented so + = the currency got stronger
+   for(int c = 0; c < 8; c++)
+     {
+      gCcyOk[c] = false; gCcyRng[c] = 0; gCcyNet[c] = 0; gCcyWkRng[c] = 0; gCcyWkNet[c] = 0;
+      int np = 0, nw = 0; double net = 0;
+      int maxw = 0;
+      for(int i = 0; i < ArraySize(gP); i++) if(gMv[i].ok && (Ci(gP[i].base) == c || Ci(gP[i].quote) == c)) maxw = MathMax(maxw, ArraySize(gMv[i].hist));
+      if(maxw == 0) continue;
+      for(int k = 0; k < maxw; k++)
+        {
+         double sum = 0; int n = 0;
+         for(int i = 0; i < ArraySize(gP); i++)
+           {
+            if(!gMv[i].ok) continue;
+            int sg = Ci(gP[i].base) == c ? 1 : (Ci(gP[i].quote) == c ? -1 : 0);
+            if(sg == 0) continue;
+            int off = maxw - ArraySize(gMv[i].hist);
+            if(k < off) continue;
+            sum += sg * gMv[i].hist[k - off]; n++;
+           }
+         if(n > 0) { net += MathAbs(sum / n); nw++; }
+        }
+      double rsum = 0, wr = 0, wn = 0;
+      for(int i = 0; i < ArraySize(gP); i++)
+        {
+         if(!gMv[i].ok) continue;
+         int sg = Ci(gP[i].base) == c ? 1 : (Ci(gP[i].quote) == c ? -1 : 0);
+         if(sg == 0) continue;
+         rsum += gMv[i].rngPct; wr += gMv[i].wkRngPct; wn += sg * gMv[i].wkNetPct; np++;
+        }
+      if(np == 0 || nw == 0) continue;
+      gCcyRng[c] = rsum / np; gCcyNet[c] = net / nw; gCcyWkRng[c] = wr / np; gCcyWkNet[c] = wn / np;
+      gCcyOk[c] = true;
+     }
+   gMovesAt = TimeCurrent();
+  }
+
+string Num(const double v, const int d) { return DoubleToString(v, d); }
+string Iso8601(const datetime t) { MqlDateTime m; TimeToStruct(t, m); return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ", m.year, m.mon, m.day, m.hour, m.min, m.sec); }
+
+string MovesJson()
+  {
+   string broker = AccountInfoString(ACCOUNT_COMPANY); StringReplace(broker, "\"", "'"); StringReplace(broker, "\\", "/");
+   string j = "{\"v\":1,\"generated_utc\":\"" + Iso8601(TimeGMT()) + "\",\"broker\":\"" + broker +
+              "\",\"weeks\":" + IntegerToString(InpMovesWeeks) + ",\"week_open_server\":\"" + TimeToString(gWeekOpen, TIME_DATE) + "\",\"pairs\":{";
+   bool first = true;
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      if(!gMv[i].ok) continue;
+      string name = gP[i].base + gP[i].quote;
+      j += (first ? "" : ",") + "\"" + name + "\":{\"rng\":" + Num(gMv[i].rngP, 1) + ",\"net\":" + Num(gMv[i].netP, 1) +
+           ",\"rngPct\":" + Num(gMv[i].rngPct, 3) + ",\"netPct\":" + Num(gMv[i].netPct, 3) +
+           ",\"wkRng\":" + Num(gMv[i].wkRngP, 1) + ",\"wkNet\":" + Num(gMv[i].wkNetP, 1) +
+           ",\"wkRngPct\":" + Num(gMv[i].wkRngPct, 3) + ",\"wkNetPct\":" + Num(gMv[i].wkNetPct, 3) + "}";
+      first = false;
+     }
+   j += "},\"ccy\":{";
+   first = true;
+   for(int c = 0; c < 8; c++)
+     {
+      if(!gCcyOk[c]) continue;
+      j += (first ? "" : ",") + "\"" + CCY[c] + "\":{\"rngPct\":" + Num(gCcyRng[c], 3) + ",\"netPct\":" + Num(gCcyNet[c], 3) +
+           ",\"wkRngPct\":" + Num(gCcyWkRng[c], 3) + ",\"wkNetPct\":" + Num(gCcyWkNet[c], 3) + "}";
+      first = false;
+     }
+   return j + "}}";
+  }
+
+// sends the moves file to GitHub, so the Tide Monitor page can show it
+void UploadMoves()
+  {
+   if(InpGitToken == "" || Tester()) return;
+   gUploadAt = TimeLocal();
+   string url = "https://api.github.com/repos/" + InpGitRepo + "/contents/" + InpGitPath;
+   string hdr = "Authorization: Bearer " + InpGitToken + "\r\nUser-Agent: TideEA\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+   char empty[], res[]; string rh;
+   int code = WebRequest("GET", url + "?ref=main", hdr, 10000, empty, res, rh);
+   if(code == -1) { gMovesNet = "moves not sent: add https://api.github.com to WebRequest URLs"; return; }
+   string sha = "";
+   if(code == 200)
+     {
+      string body = CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8);
+      int a = StringFind(body, "\"sha\":\"");
+      if(a >= 0) { a += 7; int b = StringFind(body, "\"", a); if(b > a) sha = StringSubstr(body, a, b - a); }
+     }
+   else if(code != 404) { gMovesNet = "moves not sent: GitHub said " + IntegerToString(code) + " (check the token)"; return; }
+   uchar src[], key[], dst[];
+   int n = StringToCharArray(MovesJson(), src, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(src, n - 1);                                    // drop the trailing zero
+   if(CryptEncode(CRYPT_BASE64, src, key, dst) <= 0) { gMovesNet = "moves not sent: encoding failed"; return; }
+   string b64 = CharArrayToString(dst);
+   StringReplace(b64, "\r", ""); StringReplace(b64, "\n", "");
+   string put = "{\"message\":\"Weekly moves " + Iso8601(TimeGMT()) + " (TideEA)\",\"branch\":\"main\",\"content\":\"" + b64 + "\"" +
+                (sha != "" ? ",\"sha\":\"" + sha + "\"" : "") + "}";
+   char data[];
+   int m = StringToCharArray(put, data, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(data, m - 1);
+   code = WebRequest("PUT", url, hdr + "Content-Type: application/json\r\n", 15000, data, res, rh);
+   gMovesNet = (code == 200 || code == 201) ? "moves sent to the Tide Monitor " + TimeToString(TimeLocal(), TIME_MINUTES)
+                                            : "moves not sent: GitHub said " + IntegerToString(code);
+  }
+
+void Row2(const int r, const string t, const color c)
+  {
+   string n = PNL + "m" + IntegerToString(r);
+   if(ObjectFind(0, n) < 0)
+     {
+      ObjectCreate(0, n, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, n, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, n, OBJPROP_XDISTANCE, 494);
+      ObjectSetInteger(0, n, OBJPROP_YDISTANCE, 26 + r * 15);
+      ObjectSetString(0, n, OBJPROP_FONT, "Consolas");
+      ObjectSetInteger(0, n, OBJPROP_FONTSIZE, 9);
+      ObjectSetInteger(0, n, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, n, OBJPROP_HIDDEN, true);
+     }
+   ObjectSetString(0, n, OBJPROP_TEXT, StringSubstr(t, 0, 63));
+   ObjectSetInteger(0, n, OBJPROP_COLOR, c);
+  }
+
+string Pc(const double v, const bool sign)
+  {
+   string t = DoubleToString(v, 2) + "%";
+   return (sign && v > 0) ? "+" + t : t;
+  }
+
+void PanelMoves()
+  {
+   if(!InpShowMoves) return;
+   color W = clrWhite, G = C'150,160,170', UP = C'90,200,255', DN = C'255,130,100', Y = C'255,210,90';
+   int r = 0;
+   Row2(r++, "WEEKLY MOVES  (last " + IntegerToString(InpMovesWeeks) + " weeks, your broker's prices)", W);
+   if(InpGitToken != "") Row2(r++, gMovesNet == "" ? "sending to the Tide Monitor..." : gMovesNet, G);
+   else Row2(r++, "chart only (no GitHub token set)", G);
+   Row2(r++, "", W);
+   Row2(r++, "CCY   AVG RANGE  AVG NET   THIS WEEK RANGE  NET", W);
+   for(int c = 0; c < 8; c++)
+     {
+      if(!gCcyOk[c]) continue;
+      Row2(r++, Pad(CCY[c], 6) + PadL(Pc(gCcyRng[c], false), 9) + PadL(Pc(gCcyNet[c], false), 9) +
+           PadL(Pc(gCcyWkRng[c], false), 17) + PadL(Pc(gCcyWkNet[c], true), 8), gCcyWkNet[c] > 0 ? UP : (gCcyWkNet[c] < 0 ? DN : G));
+     }
+   Row2(r++, "", W);
+   Row2(r++, "PAIR     AVG RNG  AVG NET | THIS WK RNG   NET  USED", W);
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      if(!gP[i].focus || !gMv[i].ok) continue;
+      double used = gMv[i].rngP > 0 ? gMv[i].wkRngP / gMv[i].rngP * 100.0 : 0;
+      string net = (gMv[i].wkNetP > 0 ? "+" : "") + DoubleToString(gMv[i].wkNetP, 0);
+      Row2(r++, Pad(gP[i].sym, 9) + PadL(DoubleToString(gMv[i].rngP, 0) + "p", 7) + PadL(DoubleToString(gMv[i].netP, 0) + "p", 9) + " |" +
+           PadL(DoubleToString(gMv[i].wkRngP, 0) + "p", 12) + PadL(net + "p", 7) + PadL(DoubleToString(used, 0) + "%", 6),
+           used >= 100 ? Y : (gMv[i].wkNetP > 0 ? UP : DN));
+     }
+   Row2(r++, "", W);
+   Row2(r++, "RANGE = high to low.  NET = open to close.  USED = this", G);
+   Row2(r++, "week's range as % of the average week (100%+ = full week).", G);
+   for(int k = r; k < gRows2; k++) ObjectDelete(0, PNL + "m" + IntegerToString(k));
+   gRows2 = r;
+   ObjectSetInteger(0, PNL + "bg2", OBJPROP_YSIZE, 36 + r * 15);
+   ChartRedraw();
+  }
+
+void PanelMovesBg()
+  {
+   if(!InpShowMoves) return;
+   string n = PNL + "bg2";
+   ObjectCreate(0, n, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, n, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, n, OBJPROP_XDISTANCE, 484);
+   ObjectSetInteger(0, n, OBJPROP_YDISTANCE, 18);
+   ObjectSetInteger(0, n, OBJPROP_XSIZE, 440);
+   ObjectSetInteger(0, n, OBJPROP_YSIZE, 300);
+   ObjectSetInteger(0, n, OBJPROP_BGCOLOR, C'20,28,36');
+   ObjectSetInteger(0, n, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, n, OBJPROP_COLOR, C'60,75,90');
+   ObjectSetInteger(0, n, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, n, OBJPROP_HIDDEN, true);
+  }
+
+void MovesTick()
+  {
+   if(TimeCurrent() - gMovesAt >= 900 || gMovesAt == 0) ComputeMoves();
+   if(InpGitToken != "" && !Tester() && (gUploadAt == 0 || TimeLocal() - gUploadAt >= InpUploadHours * 3600)) UploadMoves();
+   PanelMoves();
+  }
+
 //+------------------------------------------------------------------+
 int OnInit()
   {
@@ -1204,12 +1455,13 @@ int OnInit()
    if(ArraySize(gP) == 0) { Alert("TideEA: none of the pairs exist on this broker. Check the suffix setting."); return INIT_FAILED; }
    ObjectsDeleteAll(0, PNL);
    PanelBg();
+   PanelMovesBg();
    Poll();
    EventSetTimer(1);
    Note("started: " + R.name + ", " + IntegerToString(ArraySize(gP)) + " pairs watched");
    return INIT_SUCCEEDED;
   }
 void OnDeinit(const int reason) { EventKillTimer(); ObjectsDeleteAll(0, PNL); }
-void OnTimer() { if(Tester()) return; Work(); Panel(); }
+void OnTimer() { if(Tester()) return; Work(); Panel(); MovesTick(); }
 void OnTick()  { if(Tester()) { Work(); Panel(); } }
 //+------------------------------------------------------------------+

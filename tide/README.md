@@ -65,3 +65,9 @@ Compare against a second demo copy set to **Random direction** with a different 
 - `TideEA.mq5` — the EA
 - `tide_plan.txt` — the current plan (written by the scheduled task)
 - `make_tide_plan.py` — builds and checks the plan from the Tide Monitor snapshot
+
+## Weekly moves (v1.50)
+- The EA measures, from your broker's weekly candles, each pair's average weekly **range** (high to low) and **net** move (open to close) over the last 12 finished weeks, plus this week so far, and the same per currency (averaged over its 7 pairs).
+- Shown on the chart in a second panel (focus pairs and all 8 currencies, with "USED" = this week's range as % of an average week).
+- Optional: with a GitHub token set, the EA sends `tide/weekly_moves.json` here every 2 hours, and a scheduled task copies it onto the Tide Monitor page ("Weekly moves" section).
+  Token: GitHub → Settings → Developer settings → Fine-grained tokens → only this repository, permission Contents: Read and write, an expiry date. Also add `https://api.github.com` to MT5's WebRequest list.
