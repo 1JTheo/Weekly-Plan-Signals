@@ -75,3 +75,9 @@ Compare against a second demo copy set to **Random direction** with a different 
 ## v1.60: prop picks come only from "All 3 agree"
 - Prop accounts now consider only pairs in the Tide Monitor's "All 3 agree" tab (tide, month and week all point the same way). From those: tide gap 3 or more, best 3 by gap, max 2 trades leaning the same way on one currency. A crowd at an extreme still lowers a pick to pullback risk (0.25%).
 - The old "pullback day" pairs (week line against the tide) are no longer traded on prop accounts. Fewer than 3 picks is normal when not enough agreeing pairs pass the gap and currency rules.
+
+## v1.70: festive pause (Christmas and New Year)
+- No new trades from Dec 21 to Jan 3 (UTC). Inputs: InpHoliday, InpHolFromDec, InpHolToJan.
+- Open trades are closed at 12:00 UTC on Dec 24 and Dec 31 (or the Friday before, if those fall on a weekend), before the early closes. Inputs: InpHolClose, InpHolCloseHour.
+- Why: banks closed or half-staffed, thin liquidity, wide spreads and gaps; the big players behind the tide are mostly away.
+- The dashboard shows "Festive pause" while it is on; the Tide Monitor page shows the same notice.

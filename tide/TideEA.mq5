@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.60"
+#property version   "1.70"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -131,6 +131,13 @@ input bool         InpUseCalendar  = true;       // Also block high-impact MT5 c
 input int          InpNewsMinutes  = 15;         // Minutes either side of calendar news
 input int          InpTesterGMT    = 2;          // Server UTC offset (Strategy Tester only)
 
+input group "Festive pause (Christmas and New Year: thin, gappy market)"
+input bool         InpHoliday      = true;       // Pause new trades over Christmas and New Year
+input int          InpHolFromDec   = 21;         // No new trades from this December day (UTC)
+input int          InpHolToJan     = 3;          // ...up to and including this January day
+input bool         InpHolClose     = true;       // Close open trades before Dec 24 and Dec 31 early closes
+input int          InpHolCloseHour = 12;         // Hour (UTC) on Dec 24 and Dec 31 to close them
+
 input group "Weekly moves (how far each pair and currency moves in a week)"
 input int          InpMovesWeeks   = 12;         // Weeks in the average
 input bool         InpShowMoves    = true;       // Show the weekly-moves panel on the chart
@@ -223,6 +230,8 @@ bool SessionOK(const SPair &p);
 string BlockedBy(const SPair &p);
 void RefreshCalendar();
 bool FridayLate();
+bool HolidayPause();
+bool HolidayClose();
 bool WeekendClose();
 bool Signal(const string sym, const int dir, int &type, double &stopPrice, double &atr);
 bool TriggerAllowed(const int type, const int tier);
@@ -872,6 +881,23 @@ bool FridayLate()
    MqlDateTime u; TimeToStruct(UtcNow(), u);
    return u.day_of_week == 5 && u.hour >= 18;
   }
+// festive weeks: Christmas Eve to New Year. Banks are closed or half-staffed, liquidity is thin,
+// spreads widen and price can gap on small orders, so the tide's big players are mostly away.
+bool HolidayPause()
+  {
+   if(!InpHoliday) return false;
+   MqlDateTime u; TimeToStruct(UtcNow(), u);
+   return (u.mon == 12 && u.day >= InpHolFromDec) || (u.mon == 1 && u.day <= InpHolToJan);
+  }
+bool HolidayClose()
+  {
+   if(!InpHoliday || !InpHolClose) return false;
+   MqlDateTime u; TimeToStruct(UtcNow(), u);
+   if(u.mon != 12 || (u.day != 24 && u.day != 31 && u.day != 23 && u.day != 30)) return false;
+   // Dec 24 / Dec 31 from the close hour; if they fall on a weekend, the Friday before (Dec 23 / Dec 30 only when Friday)
+   if(u.day == 24 || u.day == 31) return u.hour >= InpHolCloseHour;
+   return u.day_of_week == 5 && u.hour >= InpHolCloseHour;
+  }
 bool WeekendClose()
   {
    MqlDateTime u; TimeToStruct(UtcNow(), u);
@@ -1042,6 +1068,7 @@ bool Guard()
       return false;
      }
    if(R.weekendFlat && WeekendClose() && OpenCount() > 0) CloseAll("weekend rule");
+   if(HolidayClose() && OpenCount() > 0) CloseAll("festive close: market shuts for Christmas / New Year");
    return true;
   }
 
@@ -1072,6 +1099,7 @@ void Work()
       if(maxOpen > 0 && OpenCount() >= maxOpen) { gP[i].note = "max open trades"; continue; }
       if(!R.personal && TooMuchCcy(gP[i])) { gP[i].note = "already enough trades on " + gP[i].base + "/" + gP[i].quote; continue; }
       if(FridayLate()) { gP[i].note = "no new trades late Friday"; continue; }
+      if(HolidayPause()) { gP[i].note = "festive pause: no new trades"; continue; }
       if(!SessionOK(gP[i])) { gP[i].note = "outside its sessions"; continue; }
       string blk = BlockedBy(gP[i]);
       if(blk != "") { gP[i].note = "blocked: " + blk; continue; }
@@ -1125,6 +1153,7 @@ void Panel()
      }
    Row(r++, "Room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "% of account", G);
    if(gLock != "") Row(r++, ">> " + gLock, DN);
+   if(HolidayPause()) Row(r++, ">> Festive pause: no new trades until Jan " + IntegerToString(InpHolToJan + 1), Y);
    if(InpExhaust == EX_EA)
       Row(r++, "Week lock: EA (half risk " + DoubleToString(InpSlowADR, 1) + ", lock " + DoubleToString(InpLockADR, 1) + " avg days" +
           (InpLossLock > 0 ? ", " + IntegerToString(InpLossLock) + " losses)" : ")"), G);
