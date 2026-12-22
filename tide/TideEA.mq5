@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.50"
+#property version   "1.60"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -525,12 +525,12 @@ void EvalOne(const int i)
          else gP[i].why = "not all 3 lines agree";
          return;
         }
-      if(MathAbs(L) < InpMinTideGap) { gP[i].why = "tide gap too small"; return; }
+      // prop accounts: only pairs from the "All 3 agree" tab, then the best of those by tide gap
       int d = Sgn(L);
+      if(d == 0 || Sgn(M) != d || Sgn(W) != d) { gP[i].why = "not all 3 lines agree"; return; }
+      if(MathAbs(L) < InpMinTideGap) { gP[i].why = "all 3 agree, but tide gap below " + IntegerToString(InpMinTideGap); return; }
       gP[i].dir = d;
-      if(Sgn(M) == d && Sgn(W) == d) gP[i].tier = 2;
-      else if(Sgn(M) != -d)          gP[i].tier = 1;
-      else { gP[i].tier = 0; gP[i].why = "month line against the tide"; return; }
+      gP[i].tier = 2;
       // crowd already on our side at an extreme = squeeze risk -> lower FULL to PULLBACK
       int E = InpCrowdExtreme;
       bool squeeze = (d > 0) ? (gPct[b] >= 100 - E || gPct[q] <= E) : (gPct[b] <= E || gPct[q] >= 100 - E);

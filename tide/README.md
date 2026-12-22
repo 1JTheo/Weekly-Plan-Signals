@@ -71,3 +71,7 @@ Compare against a second demo copy set to **Random direction** with a different 
 - Shown on the chart in a second panel (focus pairs and all 8 currencies, with "USED" = this week's range as % of an average week).
 - Optional: with a GitHub token set, the EA sends `tide/weekly_moves.json` here every 2 hours, and a scheduled task copies it onto the Tide Monitor page ("Weekly moves" section).
   Token: GitHub → Settings → Developer settings → Fine-grained tokens → only this repository, permission Contents: Read and write, an expiry date. Also add `https://api.github.com` to MT5's WebRequest list.
+
+## v1.60: prop picks come only from "All 3 agree"
+- Prop accounts now consider only pairs in the Tide Monitor's "All 3 agree" tab (tide, month and week all point the same way). From those: tide gap 3 or more, best 3 by gap, max 2 trades leaning the same way on one currency. A crowd at an extreme still lowers a pick to pullback risk (0.25%).
+- The old "pullback day" pairs (week line against the tide) are no longer traded on prop accounts. Fewer than 3 picks is normal when not enough agreeing pairs pass the gap and currency rules.
