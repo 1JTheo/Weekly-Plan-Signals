@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.70"
+#property version   "1.80"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -137,6 +137,9 @@ input int          InpHolFromDec   = 21;         // No new trades from this Dece
 input int          InpHolToJan     = 3;          // ...up to and including this January day
 input bool         InpHolClose     = true;       // Close open trades before Dec 24 and Dec 31 early closes
 input int          InpHolCloseHour = 12;         // Hour (UTC) on Dec 24 and Dec 31 to close them
+input bool         InpBankHol      = true;       // Pause pairs whose currency has a bank holiday today (MT5 calendar)
+input bool         InpEaster       = true;       // Pause all pairs on Good Friday and Easter Monday
+input bool         InpThanks       = true;       // Pause USD pairs on the Friday after US Thanksgiving
 
 input group "Weekly moves (how far each pair and currency moves in a week)"
 input int          InpMovesWeeks   = 12;         // Weeks in the average
@@ -165,6 +168,8 @@ string   gAsOf = "";
 datetime gGotAt = 0;
 bool     gHave[8];
 SBlock   gBlk[];
+string   gHolCcy = ",", gHolTxt = "";   // currencies on a bank holiday today, and their names
+datetime gNextHol = 0;
 datetime gGenUTC = 0, gValidUTC = 0;
 string   gPlanState = "no plan yet", gNet = "";
 datetime gLastPoll = 0;
@@ -231,6 +236,9 @@ string BlockedBy(const SPair &p);
 void RefreshCalendar();
 bool FridayLate();
 bool HolidayPause();
+void RefreshHolidays();
+string MarketHoliday();
+bool ThanksFriday();
 bool HolidayClose();
 bool WeekendClose();
 bool Signal(const string sym, const int dir, int &type, double &stopPrice, double &atr);
@@ -853,6 +861,11 @@ bool SessionOK(const SPair &p)
 string BlockedBy(const SPair &p)
   {
    datetime u = UtcNow();
+   string mh = MarketHoliday();
+   if(mh != "") return mh + " (thin market)";
+   if(ThanksFriday() && (p.base == "USD" || p.quote == "USD")) return "day after Thanksgiving (thin USD)";
+   if(StringFind(gHolCcy, "," + p.base + ",") >= 0)  return p.base + " bank holiday";
+   if(StringFind(gHolCcy, "," + p.quote + ",") >= 0) return p.quote + " bank holiday";
    for(int b = 0; b < ArraySize(gBlk); b++)
       if(u >= gBlk[b].from && u <= gBlk[b].to && (gBlk[b].ccy == p.base || gBlk[b].ccy == p.quote || gBlk[b].ccy == "ALL"))
          return gBlk[b].txt == "" ? gBlk[b].ccy + " event" : gBlk[b].txt;
@@ -873,6 +886,53 @@ void RefreshCalendar()
         {
          MqlCalendarEvent e;
          if(CalendarEventById(v[j].event_id, e) && e.importance == CALENDAR_IMPORTANCE_HIGH) { gNewsCcy += CCY[c] + ","; break; }
+        }
+     }
+  }
+// --- thin-market days: no real liquidity, so signals are mostly noise (false breaks, stop sweeps)
+datetime EasterSunday(const int y)
+  {
+   int a = y % 19, b = y / 100, c = y % 100, d = b / 4, e = b % 4, f = (b + 8) / 25, g = (b - f + 1) / 3;
+   int h = (19 * a + b - d - g + 15) % 30, i = c / 4, k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
+   int m = (a + 11 * h + 22 * l) / 451, mon = (h + l - 7 * m + 114) / 31, day = ((h + l - 7 * m + 114) % 31) + 1;
+   return StringToTime(StringFormat("%04d.%02d.%02d", y, mon, day));
+  }
+string MarketHoliday()
+  {
+   if(!InpEaster) return "";
+   datetime u = UtcNow(), d0 = u - (u % 86400);
+   MqlDateTime t; TimeToStruct(u, t);
+   datetime es = EasterSunday(t.year);
+   if(d0 == es - 2 * 86400) return "Good Friday";
+   if(d0 == es + 86400)     return "Easter Monday";
+   return "";
+  }
+bool ThanksFriday()
+  {
+   if(!InpThanks) return false;
+   MqlDateTime t; TimeToStruct(UtcNow(), t);
+   return t.mon == 11 && t.day_of_week == 5 && t.day >= 23 && t.day <= 29;   // day after the 4th Thursday
+  }
+void RefreshHolidays()
+  {
+   if(!InpBankHol || Tester() || TimeCurrent() < gNextHol) return;
+   gNextHol = TimeCurrent() + 3600;
+   gHolCcy = ","; gHolTxt = "";
+   datetime s = TimeTradeServer(), d0 = s - (s % 86400);
+   for(int c = 0; c < 8; c++)
+     {
+      MqlCalendarValue v[];
+      if(CalendarValueHistory(v, d0, d0 + 86399, NULL, CCY[c]) <= 0) continue;
+      for(int j = 0; j < ArraySize(v); j++)
+        {
+         MqlCalendarEvent e; MqlCalendarCountry k;
+         if(!CalendarEventById(v[j].event_id, e) || e.type != CALENDAR_TYPE_HOLIDAY) continue;
+         if(!CalendarCountryById(e.country_id, k)) continue;
+         // EUR: count only euro-area-wide days and Germany/France, not every member's local holiday
+         if(CCY[c] == "EUR" && k.code != "EU" && k.code != "DE" && k.code != "FR") continue;
+         gHolCcy += CCY[c] + ",";
+         gHolTxt += (gHolTxt == "" ? "" : ", ") + CCY[c] + " " + e.name;
+         break;
         }
      }
   }
@@ -1079,6 +1139,7 @@ void Work()
    if(!Tester() && TimeLocal() - gLastPoll >= 600) Poll();
    if(!PlanValid()) return;
    RefreshCalendar();
+   RefreshHolidays();
    EvaluatePairs();
 
    for(int i = 0; i < ArraySize(gP); i++)
@@ -1154,6 +1215,9 @@ void Panel()
    Row(r++, "Room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "% of account", G);
    if(gLock != "") Row(r++, ">> " + gLock, DN);
    if(HolidayPause()) Row(r++, ">> Festive pause: no new trades until Jan " + IntegerToString(InpHolToJan + 1), Y);
+   else if(MarketHoliday() != "") Row(r++, ">> " + MarketHoliday() + ": thin market, no new trades", Y);
+   if(ThanksFriday()) Row(r++, ">> Day after Thanksgiving: no new USD trades", Y);
+   if(gHolTxt != "") Row(r++, StringSubstr("Bank holiday (pairs paused): " + gHolTxt, 0, 62), Y);
    if(InpExhaust == EX_EA)
       Row(r++, "Week lock: EA (half risk " + DoubleToString(InpSlowADR, 1) + ", lock " + DoubleToString(InpLockADR, 1) + " avg days" +
           (InpLossLock > 0 ? ", " + IntegerToString(InpLossLock) + " losses)" : ")"), G);

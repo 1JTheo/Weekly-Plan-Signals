@@ -81,3 +81,11 @@ Compare against a second demo copy set to **Random direction** with a different 
 - Open trades are closed at 12:00 UTC on Dec 24 and Dec 31 (or the Friday before, if those fall on a weekend), before the early closes. Inputs: InpHolClose, InpHolCloseHour.
 - Why: banks closed or half-staffed, thin liquidity, wide spreads and gaps; the big players behind the tide are mostly away.
 - The dashboard shows "Festive pause" while it is on; the Tide Monitor page shows the same notice.
+
+## v1.80: thin-market days (holidays)
+- Bank holidays: each hour the EA reads today's holidays from the MT5 calendar. A pair pauses (no new trades) when either of its currencies has a bank holiday. EUR counts only euro-area-wide days and Germany/France. Input: InpBankHol.
+- Good Friday and Easter Monday: all pairs pause (Easter computed by the EA). Input: InpEaster.
+- Friday after US Thanksgiving: USD pairs pause. Input: InpThanks.
+- Open trades are not closed on these days; they keep their SL/TP/breakeven.
+- Why: no real liquidity, so breaks and CHoCHs are mostly false signals and stop sweeps.
+- The calendar is not available in the Strategy Tester, so backtests ignore the bank-holiday block (Easter and Thanksgiving still apply).
