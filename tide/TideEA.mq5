@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.90"
+#property version   "1.91"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -101,6 +101,10 @@ input double       InpMinStopATR   = 0.5;       // Minimum stop, x ATR
 input double       InpMaxStopATR   = 3.0;       // Skip if the stop is wider than this, x ATR
 input double       InpBreakevenR   = 1.0;       // Move stop to entry at this R (0 = off)
 input double       InpMaxSpreadPct = 15;        // Skip if spread is more than this % of the stop
+
+input group "Trading days (when the real move usually comes)"
+input bool         InpDayGate      = true;      // Tue-Thu only; Fri only for pairs that joined All 3 agree on Thu/Fri; no Monday entries
+input bool         InpMonNew       = false;     // Monday: allow pairs that joined All 3 agree on Monday itself (off = no Monday entries)
 
 input group "Shadow log (learning which signs work)"
 input bool         InpShadow       = true;      // Record every M30 trigger, its signs and its outcome
@@ -247,6 +251,8 @@ void CloseSymbol(const string sym, const string why);
 void ManageBreakeven();
 void ManageRunner();
 void ShadowAdd(const int i);
+void TrackJoin(const int i);
+string DayGate(const int i);
 void ShadowResolve();
 void ShadowLoad();
 void UploadLogs();
@@ -541,6 +547,7 @@ void EvaluatePairs()
      {
       int oldDir = gP[i].dir, oldTier = gP[i].tier;
       EvalOne(i);
+      TrackJoin(i);
       if(gP[i].dir != oldDir || gP[i].tier != oldTier) { gP[i].note = ""; gNextLockChk = 0; }
      }
    CheckLocks();
@@ -1009,6 +1016,35 @@ void RefreshHolidays()
         }
      }
   }
+// when did this pair join the All 3 agree tab this week? (first plan of the week counts as Monday)
+void TrackJoin(const int i)
+  {
+   string k = gP[i].sym;
+   int sL = Sgn(gP[i].L);
+   bool in3 = (sL != 0 && Sgn(gP[i].M) == sL && Sgn(gP[i].W) == sL);
+   long wk = WeekKey(TimeCurrent());
+   if(!in3) { if(GlobalVariableCheck(GP + "jw" + k)) { GlobalVariableDel(GP + "jw" + k); GlobalVariableDel(GP + "j" + k); } return; }
+   if((long)GVg("jw" + k, -1) != wk) { GVs("jw" + k, (double)wk); GVs("j" + k, (double)UtcNow()); }
+  }
+datetime JoinedAt(const string sym) { return (datetime)(long)GVg("j" + sym, 0); }
+
+// the real move mostly comes Tue-Thu; a pair that only joined All 3 agree on Thu/Fri can still move Thu/Fri
+string DayGate(const int i)
+  {
+   if(!InpDayGate || InpDirSource != DIR_PLAN) return "";
+   MqlDateTime u; TimeToStruct(UtcNow(), u);
+   MqlDateTime j; TimeToStruct(JoinedAt(gP[i].sym), j);
+   bool joinedToday = JoinedAt(gP[i].sym) > 0 && j.day_of_week == u.day_of_week && UtcNow() - JoinedAt(gP[i].sym) < 86400;
+   if(u.day_of_week == 1) return (InpMonNew && joinedToday) ? "" : "no Monday entries (fake-out day)";
+   if(u.day_of_week >= 2 && u.day_of_week <= 4) return "";
+   if(u.day_of_week == 5)
+     {
+      bool lateJoin = JoinedAt(gP[i].sym) > 0 && (j.day_of_week == 4 || j.day_of_week == 5) && UtcNow() - JoinedAt(gP[i].sym) < 2 * 86400;
+      return lateJoin ? "" : "Friday: only pairs new on Thu/Fri";
+     }
+   return "weekend";
+  }
+
 bool FridayLate()
   {
    MqlDateTime u; TimeToStruct(UtcNow(), u);
@@ -1238,6 +1274,8 @@ void Work()
       if(!R.personal && TooMuchCcy(gP[i])) { gP[i].note = "already enough trades on " + gP[i].base + "/" + gP[i].quote; continue; }
       if(FridayLate()) { gP[i].note = "no new trades late Friday"; continue; }
       if(HolidayPause()) { gP[i].note = "festive pause: no new trades"; continue; }
+      string dgw = DayGate(i);
+      if(dgw != "") { gP[i].note = dgw; continue; }
       if(!SessionOK(gP[i])) { gP[i].note = "outside its sessions"; continue; }
       string blk = BlockedBy(gP[i]);
       if(blk != "") { gP[i].note = "blocked: " + blk; continue; }
@@ -1298,6 +1336,7 @@ void Panel()
    Row(r++, "Room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "% of account", G);
    if(gLock != "") Row(r++, ">> " + gLock, DN);
    if(InpShadow) Row(r++, "Shadow log: following " + IntegerToString(ArraySize(gSh)) + ", recorded " + IntegerToString(gShDone) + (gLogNet != "" ? " | " + gLogNet : ""), G);
+   if(InpDayGate) Row(r++, "Days: Tue-Thu; Fri only pairs new on Thu/Fri; no Monday", G);
    if(InpPartialPct > 0) Row(r++, "Exit: " + DoubleToString(InpPartialPct, 0) + "% at " + DoubleToString(InpRR, 1) + "R, rest to " + DoubleToString(InpTPFinal, 1) + "R, stop to " + DoubleToString(InpRR, 1) + "R +" + DoubleToString(InpLockPips, 0) + "p", G);
    if(HolidayPause()) Row(r++, ">> Festive pause: no new trades until Jan " + IntegerToString(InpHolToJan + 1), Y);
    else if(MarketHoliday() != "") Row(r++, ">> " + MarketHoliday() + ": thin market, no new trades", Y);
@@ -1724,6 +1763,14 @@ bool OpenedSince(const string sym, const datetime t)
    return false;
   }
 
+string JoinTxt(const string sym)
+  {
+   datetime jt = JoinedAt(sym);
+   if(jt <= 0) return ",";
+   MqlDateTime j; TimeToStruct(jt, j);
+   string days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+   return days[j.day_of_week] + "," + DoubleToString((double)(UtcNow() - jt) / 3600.0, 1);
+  }
 string Clean(string x) { StringReplace(x, ",", ";"); StringReplace(x, "|", "/"); StringReplace(x, "\n", " "); return x; }
 
 void ShadowSave()
@@ -1787,7 +1834,7 @@ void ShadowAdd(const int i)
                 IntegerToString(SignSweep(sym, d)) + "," + IntegerToString(StructTrend(sym, PERIOD_H4) == d ? 1 : 0) + "," +
                 IntegerToString(CcyFlow(gP[i].base, b)) + "," + IntegerToString(CcyFlow(gP[i].quote, -b)) + "," +
                 IntegerToString(WeekLosses(sym)) + "," + IntegerToString(gP[i].shStops) + "," +
-                IntegerToString(gP[i].L) + "," + DoubleToString(dist / PipSize(sym), 1);
+                IntegerToString(gP[i].L) + "," + DoubleToString(dist / PipSize(sym), 1) + "," + JoinTxt(sym);
    int k = ArraySize(gSh); ArrayResize(gSh, k + 1);
    gSh[k].t = bt; gSh[k].sym = sym; gSh[k].dir = d; gSh[k].entry = entry; gSh[k].stop = stop; gSh[k].risk = dist; gSh[k].pre = pre;
    ShadowSave();
@@ -1825,7 +1872,7 @@ void ShadowResolve()
       int h = FileOpen(ShFile(), FILE_READ | FILE_WRITE | FILE_TXT | FILE_COMMON | FILE_ANSI);
       if(h == INVALID_HANDLE) continue;
       FileSeek(h, 0, SEEK_END);
-      if(isNew) FileWriteString(h, "time_utc,account,profile,symbol,dir,trigger,tier,pick,traded,why,day,hour_utc,s1_sweep,s2_h4,s3_base,s3_quote,s4_losses_wk,s4_fakes_wk,tide_gap,risk_pips,first,hours_to_2R,maxR,maxR_runner,ended_by\n");
+      if(isNew) FileWriteString(h, "time_utc,account,profile,symbol,dir,trigger,tier,pick,traded,why,day,hour_utc,s1_sweep,s2_h4,s3_base,s3_quote,s4_losses_wk,s4_fakes_wk,tide_gap,risk_pips,joined_day,hours_since_joined,first,hours_to_2R,maxR,maxR_runner,ended_by\n");
       FileWriteString(h, gSh[k].pre + "," + first + "," + (hrs2 < 0 ? "" : DoubleToString(hrs2, 1)) + "," + DoubleToString(maxR, 2) + "," +
                       DoubleToString(MathMin(maxRun, maxR), 2) + "," + endBy + "\n");
       FileClose(h);

@@ -114,3 +114,10 @@ Compare against a second demo copy set to **Random direction** with a different 
 
 ### Weekly review
 - A scheduled task runs Saturdays 11:17 Tallinn. It reads tide/logs/, writes tide/reports/review_YYYY-MM-DD.md and proposes at most one change, only when the evidence is strong (100+ rows, +8 win-rate points in both halves of the data). The EA is changed only after Joseph approves.
+
+## v1.91: trading days
+- From Joseph's manual review: the real move mostly comes Tuesday to Thursday; pairs that join "All 3 agree" on Thursday or Friday can still move before the week ends.
+- Rule (InpDayGate, on): no Monday entries; Tuesday to Thursday normal; Friday only for pairs that joined All 3 agree on Thursday or Friday. InpMonNew lets a pair that joined on Monday itself trade on Monday (off by default).
+- The EA remembers when each pair joined the tab this week (first plan of the week counts as joining). A pair that drops out and comes back counts as new from its return.
+- The shadow log still records Monday and Friday triggers, with joined_day and hours_since_joined, so the weekly review can check the rule.
+- Note: the first time the EA runs mid-week, every pair counts as joining that day.
