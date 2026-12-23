@@ -89,3 +89,28 @@ Compare against a second demo copy set to **Random direction** with a different 
 - Open trades are not closed on these days; they keep their SL/TP/breakeven.
 - Why: no real liquidity, so breaks and CHoCHs are mostly false signals and stop sweeps.
 - The calendar is not available in the Strategy Tester, so backtests ignore the bank-holiday block (Easter and Thanksgiving still apply).
+
+## v1.90: partial take profit, runner, shadow log (learning loop)
+### Exit
+- TP is now a runner target: InpTPFinal (default 4R, use 3 to 5).
+- At InpRR (2R) the EA closes InpPartialPct (90%) of the trade.
+- Breakeven at 1R stays. After the partial, the stop stays at entry until price is InpLockPips (15 pips) past the 2R level, then it moves to the 2R level.
+- A lot too small to split is closed whole at 2R, as before. InpPartialPct = 0 gives the old exit (single TP at InpRR).
+
+### Shadow log (never trades)
+- On every closed M30 bar, for each pair in the All 3 agree tab, if a BOS, CHoCH or pullback fires in the tide direction, the EA records it, traded or not, with the "ready" signs:
+  - s1_sweep: this week price took out a previous day's high (sell) or low (buy) and the last H4 closed back inside (the early fake-out is done).
+  - s2_h4: H4 structure already points the tide's way.
+  - s3_base / s3_quote: how many of each currency's 7 pairs move the trade's way today.
+  - s4_losses_wk / s4_fakes_wk: losing trades and shadow stop-outs on this pair earlier this week.
+- It then follows each one on M5 bars: first (2R or stop first), hours_to_2R, maxR (before the original stop), maxR_runner (before price came back to entry after 1R), ended_by (stop, time, 6R).
+- Files: Common\Files\TideEA_shadow_<login>.csv; open records survive restarts (TideEA_shadow_open_*.txt).
+- Uploads every InpUploadHours to tide/logs/shadow_<login>.csv and tide/logs/trades_<login>_<magic>.csv (closed trades with result in R). Needs the GitHub token and https://api.github.com in WebRequest.
+
+### Timing study (TideTimingStudy.mq5, a script)
+- Replays years of M30 history on the 28 pairs. Each week's real move (hindsight) stands in for a correct Tide call, so it measures timing only.
+- For each BOS/CHoCH in the week's direction it records the same signs, whether the entry came before or after the week's extreme against the move, and the result with the old exit (2R + breakeven) and the new exit (90% at 2R + runner).
+- Output: Common\Files\TideTiming_summary.txt and TideTiming_events.csv.
+
+### Weekly review
+- A scheduled task runs Saturdays 11:17 Tallinn. It reads tide/logs/, writes tide/reports/review_YYYY-MM-DD.md and proposes at most one change, only when the evidence is strong (100+ rows, +8 win-rate points in both halves of the data). The EA is changed only after Joseph approves.

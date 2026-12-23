@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.80"
+#property version   "1.90"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -92,12 +92,20 @@ input group "Entry"
 input ENUM_TRIGGER InpTrigger      = TRG_CHOCH; // Entry trigger
 input ENUM_TIMEFRAMES InpEntryTF   = PERIOD_M30;// Entry chart
 input int          InpSwingBars    = 2;         // Swing size (bars each side)
-input double       InpRR           = 2.0;       // Take profit, in R
+input double       InpRR           = 2.0;       // Partial take profit at this R (the old 2R target)
+input double       InpPartialPct   = 90;        // % of the trade closed at the partial (0 = off: full TP at the partial R)
+input double       InpTPFinal      = 4.0;       // Runner's real take profit, in R (3 to 5)
+input double       InpLockPips     = 15;        // Runner: stop moves from entry to the partial level once price is this many pips past it
 input double       InpStopBufATR   = 0.2;       // Stop buffer beyond the swing, x ATR
 input double       InpMinStopATR   = 0.5;       // Minimum stop, x ATR
 input double       InpMaxStopATR   = 3.0;       // Skip if the stop is wider than this, x ATR
 input double       InpBreakevenR   = 1.0;       // Move stop to entry at this R (0 = off)
 input double       InpMaxSpreadPct = 15;        // Skip if spread is more than this % of the stop
+
+input group "Shadow log (learning which signs work)"
+input bool         InpShadow       = true;      // Record every M30 trigger, its signs and its outcome
+input int          InpShadowHours  = 120;       // Follow each trigger for at most this many hours
+input bool         InpUploadLogs   = true;      // Send the logs to GitHub tide/logs/ (needs the GitHub token)
 
 input group "Week move used up (exhaustion lock)"
 input ENUM_EXHAUST InpExhaust      = EX_EA;     // Who decides the week's move is done (one at a time)
@@ -190,8 +198,18 @@ struct SPair
    string note;
    double move;         // this week's move in the plan direction, in average days (EA lock)
    string lockWhy;      // why the pair is locked for the week ("" = not locked)
+   bool   nb;           // a new entry bar closed on this pass (shadow log)
+   int    shStops;      // shadow triggers on this pair that hit their stop this week (fake-outs)
+   long   shWk;         // week those were counted in
   };
 SPair gP[];
+
+//--- shadow log (records triggers and outcomes; never trades)
+struct SShadow { datetime t; string sym; int dir; double entry, stop, risk; string pre; };
+SShadow  gSh[];
+datetime gShResAt = 0, gLogUpAt = 0;
+int      gShDone = 0;
+string   gLogNet = "";
 
 //--- account rules
 struct SRules { string name; double daily, maxl, target, weekly; bool trailing, dayRefFromStart, weekendFlat, personal; };
@@ -227,6 +245,11 @@ bool TooMuchCcy(const SPair &p);
 void CloseAll(const string why);
 void CloseSymbol(const string sym, const string why);
 void ManageBreakeven();
+void ManageRunner();
+void ShadowAdd(const int i);
+void ShadowResolve();
+void ShadowLoad();
+void UploadLogs();
 double WeekMoveADR(const string sym, const int dir);
 bool CheckPairLock(const int i);
 void CheckLocks();
@@ -709,6 +732,56 @@ void ManageBreakeven()
      }
   }
 
+// at InpRR (2R): close InpPartialPct (90%) and let the rest run to InpTPFinal (4R).
+// the stop stays at entry (breakeven) until price is InpLockPips past the 2R level, then it moves to 2R.
+void ManageRunner()
+  {
+   if(InpPartialPct <= 0) return;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      string s = PositionGetString(POSITION_SYMBOL);
+      string id = IntegerToString(PositionGetInteger(POSITION_IDENTIFIER));
+      double op = PositionGetDouble(POSITION_PRICE_OPEN), sl = PositionGetDouble(POSITION_SL), tp = PositionGetDouble(POSITION_TP);
+      double vol = PositionGetDouble(POSITION_VOLUME);
+      bool buy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      double r0 = GVg("r" + id, 0);
+      if(r0 <= 0 && tp > 0 && InpTPFinal > 0) r0 = MathAbs(tp - op) / InpTPFinal;   // fallback after a restart
+      if(r0 <= 0) continue;
+      int dg = (int)SymbolInfoInteger(s, SYMBOL_DIGITS);
+      double pt = SymbolInfoDouble(s, SYMBOL_POINT);
+      double px = buy ? SymbolInfoDouble(s, SYMBOL_BID) : SymbolInfoDouble(s, SYMBOL_ASK);
+      double gain = buy ? px - op : op - px;
+      double lvl = buy ? op + InpRR * r0 : op - InpRR * r0;
+      if(GVg("pd" + id, 0) == 0)
+        {
+         if(gain < InpRR * r0) continue;
+         double step = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP), vmin = SymbolInfoDouble(s, SYMBOL_VOLUME_MIN);
+         double cut = MathFloor(vol * InpPartialPct / 100.0 / step + 1e-9) * step;
+         if(cut < vmin || vol - cut < vmin - 1e-9)
+           {
+            // too small to split: take the whole trade at the partial R, as before
+            if(trade.PositionClose(t)) Note(s + " closed at " + DoubleToString(InpRR, 1) + "R (lot too small to split)");
+            continue;
+           }
+         if(trade.PositionClosePartial(t, cut))
+           {
+            GVs("pd" + id, 1);
+            Note(s + " " + DoubleToString(InpPartialPct, 0) + "% closed at " + DoubleToString(InpRR, 1) + "R, runner aims for " + DoubleToString(InpTPFinal, 1) + "R");
+           }
+         continue;
+        }
+      bool locked = buy ? (sl >= lvl - pt) : (sl > 0 && sl <= lvl + pt);
+      if(locked) continue;
+      if(gain >= InpRR * r0 + InpLockPips * PipSize(s))
+        {
+         double nsl = NormalizeDouble(lvl, dg);
+         if(trade.PositionModify(t, nsl, tp)) Note(s + " runner: stop moved to the " + DoubleToString(InpRR, 1) + "R level");
+        }
+     }
+  }
+
 //+------------------------------------------------------------------+
 //| week move used up: lock a pair until next week                   |
 //|  EA lock  : the pair already moved InpLockADR average days in    |
@@ -1058,7 +1131,8 @@ void TryEntry(SPair &p, const int type, double stopPrice, const double atr)
    if(dist < InpMinStopATR * atr) { dist = InpMinStopATR * atr; sl = dir > 0 ? entry - dist : entry + dist; }
    if(dist > InpMaxStopATR * atr) { p.note = TypeTxt(type) + " skipped: stop too wide"; Note(sym + " " + p.note); return; }
    if((ask - bid) > dist * InpMaxSpreadPct / 100.0) { p.note = TypeTxt(type) + " skipped: spread too wide"; Note(sym + " " + p.note); return; }
-   double tp = dir > 0 ? entry + InpRR * dist : entry - InpRR * dist;
+   double tpR = (InpPartialPct > 0 && InpTPFinal > InpRR) ? InpTPFinal : InpRR;  // runner TP, or the old single TP
+   double tp = dir > 0 ? entry + tpR * dist : entry - tpR * dist;
    sl = NormalizeDouble(sl, dg); tp = NormalizeDouble(tp, dg);
 
    // risk: tier %, cut to the room left before the nearest limit
@@ -1086,6 +1160,7 @@ void TryEntry(SPair &p, const int type, double stopPrice, const double atr)
       p.note = DirTxt(dir) + " " + DoubleToString(lots, 2) + " lots (" + TypeTxt(type) + ", " + TierTxt(p.tier) + (slow ? ", half risk" : "") + ")";
       Note(sym + " " + p.note);
       LogTrade(p, type, lots, entry, sl, tp, riskMoney);
+      GVs("r" + IntegerToString((long)trade.ResultOrder()), dist);   // 1R in price, for the partial and the runner
      }
    else Note(sym + " order failed: " + trade.ResultRetcodeDescription());
   }
@@ -1136,6 +1211,7 @@ void Work()
   {
    if(!Guard()) return;
    ManageBreakeven();
+   ManageRunner();
    if(!Tester() && TimeLocal() - gLastPoll >= 600) Poll();
    if(!PlanValid()) return;
    RefreshCalendar();
@@ -1153,6 +1229,7 @@ void Work()
       datetime bt = iTime(gP[i].sym, InpEntryTF, 0);
       if(bt == 0 || bt == gP[i].lastBar) continue;      // act once per new closed bar
       gP[i].lastBar = bt;
+      gP[i].nb = true;
       if(!gP[i].focus || gP[i].dir == 0 || gP[i].tier == 0) continue;
       if(OpenOn(gP[i].sym) != 0) continue;              // one trade per pair, never both directions
       if(CheckPairLock(i)) { gP[i].note = "locked for the week: " + gP[i].lockWhy; continue; }
@@ -1169,6 +1246,12 @@ void Work()
       if(!TriggerAllowed(type, gP[i].tier)) { gP[i].note = TypeTxt(type) + " seen, not the chosen trigger"; continue; }
       TryEntry(gP[i], type, stp, atr);
      }
+
+   // shadow log: every trigger on the All 3 agree pairs, traded or not, with its signs
+   for(int i = 0; i < ArraySize(gP); i++)
+      if(gP[i].nb) { gP[i].nb = false; ShadowAdd(i); }
+   ShadowResolve();
+   UploadLogs();
   }
 
 //--- chart dashboard: shows exactly what came from the Tide Monitor, and the maths behind every pick
@@ -1214,6 +1297,8 @@ void Panel()
      }
    Row(r++, "Room before " + which + " limit: " + DoubleToString(room / size * 100.0, 2) + "% of account", G);
    if(gLock != "") Row(r++, ">> " + gLock, DN);
+   if(InpShadow) Row(r++, "Shadow log: following " + IntegerToString(ArraySize(gSh)) + ", recorded " + IntegerToString(gShDone) + (gLogNet != "" ? " | " + gLogNet : ""), G);
+   if(InpPartialPct > 0) Row(r++, "Exit: " + DoubleToString(InpPartialPct, 0) + "% at " + DoubleToString(InpRR, 1) + "R, rest to " + DoubleToString(InpTPFinal, 1) + "R, stop to " + DoubleToString(InpRR, 1) + "R +" + DoubleToString(InpLockPips, 0) + "p", G);
    if(HolidayPause()) Row(r++, ">> Festive pause: no new trades until Jan " + IntegerToString(InpHolToJan + 1), Y);
    else if(MarketHoliday() != "") Row(r++, ">> " + MarketHoliday() + ": thin market, no new trades", Y);
    if(ThanksFriday()) Row(r++, ">> Day after Thanksgiving: no new USD trades", Y);
@@ -1417,15 +1502,14 @@ string MovesJson()
   }
 
 // sends the moves file to GitHub, so the Tide Monitor page can show it
-void UploadMoves()
+// PUT one file into the GitHub repo (creates or replaces it). Returns "" when it worked, else what went wrong.
+string GitPut(const string path, const string content, const string msg)
   {
-   if(InpGitToken == "" || Tester()) return;
-   gUploadAt = TimeLocal();
-   string url = "https://api.github.com/repos/" + InpGitRepo + "/contents/" + InpGitPath;
+   string url = "https://api.github.com/repos/" + InpGitRepo + "/contents/" + path;
    string hdr = "Authorization: Bearer " + InpGitToken + "\r\nUser-Agent: TideEA\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
    char empty[], res[]; string rh;
    int code = WebRequest("GET", url + "?ref=main", hdr, 10000, empty, res, rh);
-   if(code == -1) { gMovesNet = "moves not sent: add https://api.github.com to WebRequest URLs"; return; }
+   if(code == -1) return "add https://api.github.com to WebRequest URLs";
    string sha = "";
    if(code == 200)
      {
@@ -1433,21 +1517,28 @@ void UploadMoves()
       int a = StringFind(body, "\"sha\":\"");
       if(a >= 0) { a += 7; int b = StringFind(body, "\"", a); if(b > a) sha = StringSubstr(body, a, b - a); }
      }
-   else if(code != 404) { gMovesNet = "moves not sent: GitHub said " + IntegerToString(code) + " (check the token)"; return; }
+   else if(code != 404) return "GitHub said " + IntegerToString(code) + " (check the token)";
    uchar src[], key[], dst[];
-   int n = StringToCharArray(MovesJson(), src, 0, WHOLE_ARRAY, CP_UTF8);
+   int n = StringToCharArray(content, src, 0, WHOLE_ARRAY, CP_UTF8);
    ArrayResize(src, n - 1);                                    // drop the trailing zero
-   if(CryptEncode(CRYPT_BASE64, src, key, dst) <= 0) { gMovesNet = "moves not sent: encoding failed"; return; }
+   if(CryptEncode(CRYPT_BASE64, src, key, dst) <= 0) return "encoding failed";
    string b64 = CharArrayToString(dst);
    StringReplace(b64, "\r", ""); StringReplace(b64, "\n", "");
-   string put = "{\"message\":\"Weekly moves " + Iso8601(TimeGMT()) + " (TideEA)\",\"branch\":\"main\",\"content\":\"" + b64 + "\"" +
+   string put = "{\"message\":\"" + msg + "\",\"branch\":\"main\",\"content\":\"" + b64 + "\"" +
                 (sha != "" ? ",\"sha\":\"" + sha + "\"" : "") + "}";
    char data[];
    int m = StringToCharArray(put, data, 0, WHOLE_ARRAY, CP_UTF8);
    ArrayResize(data, m - 1);
-   code = WebRequest("PUT", url, hdr + "Content-Type: application/json\r\n", 15000, data, res, rh);
-   gMovesNet = (code == 200 || code == 201) ? "moves sent to the Tide Monitor " + TimeToString(TimeLocal(), TIME_MINUTES)
-                                            : "moves not sent: GitHub said " + IntegerToString(code);
+   code = WebRequest("PUT", url, hdr + "Content-Type: application/json\r\n", 20000, data, res, rh);
+   return (code == 200 || code == 201) ? "" : "GitHub said " + IntegerToString(code);
+  }
+
+void UploadMoves()
+  {
+   if(InpGitToken == "" || Tester()) return;
+   gUploadAt = TimeLocal();
+   string e = GitPut(InpGitPath, MovesJson(), "Weekly moves " + Iso8601(TimeGMT()) + " (TideEA)");
+   gMovesNet = (e == "") ? "moves sent to the Tide Monitor " + TimeToString(TimeLocal(), TIME_MINUTES) : "moves not sent: " + e;
   }
 
 void Row2(const int r, const string t, const color c)
@@ -1534,6 +1625,285 @@ void MovesTick()
    PanelMoves();
   }
 
+
+//+------------------------------------------------------------------+
+//| shadow log: every M30 trigger on an All 3 agree pair, traded or  |
+//| not, with the "is the real move here?" signs and what happened   |
+//| next. Nothing here places or changes a trade.                    |
+//|  s1 sweep : this week price took out a previous day's high (for a|
+//|             sell; low for a buy) and the last H4 closed back     |
+//|             inside, i.e. the fake-out against the tide is done   |
+//|  s2 h4    : H4 structure already points the tide's way           |
+//|  s3 base/quote : of each currency's 7 pairs, how many move the   |
+//|             trade's way today (real flow shows across the basket)|
+//|  s4       : losing trades and shadow fake-outs on this pair      |
+//|             earlier this week                                    |
+//+------------------------------------------------------------------+
+
+string ShFile()     { return "TideEA_shadow_" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + ".csv"; }
+string ShOpenFile() { return "TideEA_shadow_open_" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + "_" + IntegerToString(InpMagic) + ".txt"; }
+
+int StructTrend(const string sym, const ENUM_TIMEFRAMES tf)
+  {
+   int N = 200, n = InpSwingBars;
+   double hi[], lo[], cl[];
+   if(CopyHigh(sym, tf, 1, N, hi) < N || CopyLow(sym, tf, 1, N, lo) < N || CopyClose(sym, tf, 1, N, cl) < N) return 0;
+   int trend = 0; double shP = 0, slP = 0; bool shUsed = true, slUsed = true;
+   for(int j = 2 * n; j < N; j++)
+     {
+      int s = j - n; bool isH = true, isL = true;
+      for(int m = 1; m <= n; m++)
+        {
+         if(hi[s] <= hi[s - m] || hi[s] <= hi[s + m]) isH = false;
+         if(lo[s] >= lo[s - m] || lo[s] >= lo[s + m]) isL = false;
+        }
+      if(isH) { shP = hi[s]; shUsed = false; }
+      if(isL) { slP = lo[s]; slUsed = false; }
+      if(!shUsed && cl[j] > shP) { shUsed = true; trend = 1; }
+      else if(!slUsed && cl[j] < slP) { slUsed = true; trend = -1; }
+     }
+   return trend;
+  }
+
+int SignSweep(const string sym, const int d)
+  {
+   datetime ws = iTime(sym, PERIOD_W1, 0);
+   int nb = iBarShift(sym, PERIOD_H4, ws);
+   if(nb < 1) return 0;
+   double swept = 0;
+   for(int k = nb; k >= 1; k--)
+     {
+      datetime tk = iTime(sym, PERIOD_H4, k);
+      int ds = iBarShift(sym, PERIOD_D1, tk);
+      double ref = d < 0 ? iHigh(sym, PERIOD_D1, ds + 1) : iLow(sym, PERIOD_D1, ds + 1);
+      double x   = d < 0 ? iHigh(sym, PERIOD_H4, k) : iLow(sym, PERIOD_H4, k);
+      if(ref > 0 && (d < 0 ? x > ref : x < ref)) swept = ref;
+     }
+   if(swept == 0) return 0;
+   double c1 = iClose(sym, PERIOD_H4, 1);
+   return (d < 0 ? c1 < swept : c1 > swept) ? 1 : 0;
+  }
+
+// how many of currency c's pairs show c moving the 'want' way today (+1 stronger, -1 weaker)
+int CcyFlow(const string c, const int want)
+  {
+   int n = 0;
+   for(int i = 0; i < ArraySize(gP); i++)
+     {
+      if(gP[i].base != c && gP[i].quote != c) continue;
+      double o = iOpen(gP[i].sym, PERIOD_D1, 0), x = iClose(gP[i].sym, InpEntryTF, 1);
+      if(o <= 0 || x <= 0) continue;
+      double chg = (gP[i].base == c) ? x - o : o - x;
+      if(want * chg > 0) n++;
+     }
+   return n;
+  }
+
+int WeekLosses(const string sym)
+  {
+   if(!HistorySelect(iTime(sym, PERIOD_W1, 0), TimeCurrent())) return 0;
+   int n = 0;
+   for(int k = HistoryDealsTotal() - 1; k >= 0; k--)
+     {
+      ulong d = HistoryDealGetTicket(k);
+      if(HistoryDealGetInteger(d, DEAL_MAGIC) != InpMagic || HistoryDealGetString(d, DEAL_SYMBOL) != sym) continue;
+      if(HistoryDealGetInteger(d, DEAL_ENTRY) != DEAL_ENTRY_OUT) continue;
+      if(HistoryDealGetDouble(d, DEAL_PROFIT) + HistoryDealGetDouble(d, DEAL_SWAP) + HistoryDealGetDouble(d, DEAL_COMMISSION) < 0) n++;
+     }
+   return n;
+  }
+
+bool OpenedSince(const string sym, const datetime t)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong k = PositionGetTicket(i);
+      if(k == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic || PositionGetString(POSITION_SYMBOL) != sym) continue;
+      if((datetime)PositionGetInteger(POSITION_TIME) >= t) return true;
+     }
+   return false;
+  }
+
+string Clean(string x) { StringReplace(x, ",", ";"); StringReplace(x, "|", "/"); StringReplace(x, "\n", " "); return x; }
+
+void ShadowSave()
+  {
+   int h = FileOpen(ShOpenFile(), FILE_WRITE | FILE_TXT | FILE_COMMON | FILE_ANSI);
+   if(h == INVALID_HANDLE) return;
+   for(int k = 0; k < ArraySize(gSh); k++)
+      FileWriteString(h, IntegerToString((long)gSh[k].t) + "|" + gSh[k].sym + "|" + IntegerToString(gSh[k].dir) + "|" +
+                      DoubleToString(gSh[k].entry, 6) + "|" + DoubleToString(gSh[k].stop, 6) + "|" + DoubleToString(gSh[k].risk, 6) + "|" + gSh[k].pre + "\n");
+   FileClose(h);
+  }
+
+void ShadowLoad()
+  {
+   ArrayResize(gSh, 0);
+   if(!FileIsExist(ShOpenFile(), FILE_COMMON)) return;
+   int h = FileOpen(ShOpenFile(), FILE_READ | FILE_TXT | FILE_COMMON | FILE_ANSI);
+   if(h == INVALID_HANDLE) return;
+   while(!FileIsEnding(h))
+     {
+      string ln = FileReadString(h), f[];
+      if(StringSplit(ln, '|', f) < 7) continue;
+      int k = ArraySize(gSh); ArrayResize(gSh, k + 1);
+      gSh[k].t = (datetime)StringToInteger(f[0]); gSh[k].sym = f[1]; gSh[k].dir = (int)StringToInteger(f[2]);
+      gSh[k].entry = StringToDouble(f[3]); gSh[k].stop = StringToDouble(f[4]); gSh[k].risk = StringToDouble(f[5]); gSh[k].pre = f[6];
+     }
+   FileClose(h);
+  }
+
+void ShadowAdd(const int i)
+  {
+   if(!InpShadow) return;
+   int d = 0;
+   if(InpDirSource == DIR_PLAN)
+     {
+      int sL = Sgn(gP[i].L);
+      if(sL != 0 && Sgn(gP[i].M) == sL && Sgn(gP[i].W) == sL) d = sL;     // the All 3 agree tab
+     }
+   else d = gP[i].dir;
+   if(d == 0) return;
+   string sym = gP[i].sym;
+   int type; double stp, atr;
+   if(!Signal(sym, d, type, stp, atr)) return;
+   double entry = d > 0 ? SymbolInfoDouble(sym, SYMBOL_ASK) : SymbolInfoDouble(sym, SYMBOL_BID);
+   double stop = d > 0 ? stp - InpStopBufATR * atr : stp + InpStopBufATR * atr;
+   if((d > 0 && stop >= entry) || (d < 0 && stop <= entry)) return;
+   double dist = MathAbs(entry - stop);
+   if(dist < InpMinStopATR * atr) { dist = InpMinStopATR * atr; stop = d > 0 ? entry - dist : entry + dist; }
+
+   long wk = WeekKey(TimeCurrent());
+   if(gP[i].shWk != wk) { gP[i].shWk = wk; gP[i].shStops = 0; }
+   datetime bt = iTime(sym, InpEntryTF, 0);
+   bool traded = OpenedSince(sym, bt) && OpenOn(sym) == d;
+   string why = traded ? "traded" : (OpenOn(sym) != 0 ? "a trade already open" : (!gP[i].focus ? "not one of the picks" : Clean(gP[i].note)));
+   MqlDateTime u; TimeToStruct(UtcNow(), u);
+   string days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+   int b = d > 0 ? 1 : -1;
+   string pre = TimeToString(UtcNow(), TIME_DATE | TIME_MINUTES) + "," + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + "," + Clean(R.name) + "," +
+                sym + "," + DirTxt(d) + "," + TypeTxt(type) + "," + TierTxt(gP[i].tier) + "," + (gP[i].focus ? "1" : "0") + "," + (traded ? "1" : "0") + "," + why + "," +
+                days[u.day_of_week] + "," + IntegerToString(u.hour) + "," +
+                IntegerToString(SignSweep(sym, d)) + "," + IntegerToString(StructTrend(sym, PERIOD_H4) == d ? 1 : 0) + "," +
+                IntegerToString(CcyFlow(gP[i].base, b)) + "," + IntegerToString(CcyFlow(gP[i].quote, -b)) + "," +
+                IntegerToString(WeekLosses(sym)) + "," + IntegerToString(gP[i].shStops) + "," +
+                IntegerToString(gP[i].L) + "," + DoubleToString(dist / PipSize(sym), 1);
+   int k = ArraySize(gSh); ArrayResize(gSh, k + 1);
+   gSh[k].t = bt; gSh[k].sym = sym; gSh[k].dir = d; gSh[k].entry = entry; gSh[k].stop = stop; gSh[k].risk = dist; gSh[k].pre = pre;
+   ShadowSave();
+  }
+
+// follows each open record on M5 bars: did 2R come before the stop, and how far did it run
+void ShadowResolve()
+  {
+   if(!InpShadow || ArraySize(gSh) == 0 || TimeCurrent() - gShResAt < 60) return;
+   gShResAt = TimeCurrent();
+   bool changed = false;
+   for(int k = ArraySize(gSh) - 1; k >= 0; k--)
+     {
+      MqlRates r[];
+      int n = CopyRates(gSh[k].sym, PERIOD_M5, gSh[k].t, TimeCurrent(), r);
+      if(n <= 0) continue;
+      int d = gSh[k].dir; double e = gSh[k].entry, st = gSh[k].stop, R1 = gSh[k].risk;
+      string first = ""; double maxR = 0, maxRun = 0, hrs2 = -1; bool be = false, runOn = true, ended = false; string endBy = "";
+      for(int j = 0; j < n - 1; j++)                                      // closed M5 bars only
+        {
+         bool hitStop = d > 0 ? r[j].low <= st : r[j].high >= st;
+         if(hitStop) { if(first == "") first = "stop"; ended = true; endBy = "stop"; break; }
+         double fav = (d > 0 ? r[j].high - e : e - r[j].low) / R1;
+         if(runOn && be && (d > 0 ? r[j].low <= e : r[j].high >= e)) runOn = false;   // a runner at breakeven would be out here
+         maxR = MathMax(maxR, fav);
+         if(runOn) maxRun = MathMax(maxRun, fav);
+         if(fav >= 1) be = true;
+         if(first == "" && fav >= 2) { first = "2R"; hrs2 = (double)(r[j].time - gSh[k].t) / 3600.0; }
+         if(maxR >= 6) { ended = true; endBy = "6R"; break; }
+         if(r[j].time - gSh[k].t >= InpShadowHours * 3600) { ended = true; endBy = "time"; break; }
+        }
+      if(!ended) continue;
+      if(first == "") first = "none";
+      bool isNew = !FileIsExist(ShFile(), FILE_COMMON);
+      int h = FileOpen(ShFile(), FILE_READ | FILE_WRITE | FILE_TXT | FILE_COMMON | FILE_ANSI);
+      if(h == INVALID_HANDLE) continue;
+      FileSeek(h, 0, SEEK_END);
+      if(isNew) FileWriteString(h, "time_utc,account,profile,symbol,dir,trigger,tier,pick,traded,why,day,hour_utc,s1_sweep,s2_h4,s3_base,s3_quote,s4_losses_wk,s4_fakes_wk,tide_gap,risk_pips,first,hours_to_2R,maxR,maxR_runner,ended_by\n");
+      FileWriteString(h, gSh[k].pre + "," + first + "," + (hrs2 < 0 ? "" : DoubleToString(hrs2, 1)) + "," + DoubleToString(maxR, 2) + "," +
+                      DoubleToString(MathMin(maxRun, maxR), 2) + "," + endBy + "\n");
+      FileClose(h);
+      if(first == "stop")
+         for(int i = 0; i < ArraySize(gP); i++)
+            if(gP[i].sym == gSh[k].sym && gP[i].shWk == WeekKey(gSh[k].t)) gP[i].shStops++;
+      gShDone++;
+      int last = ArraySize(gSh) - 1;
+      for(int m = k; m < last; m++) gSh[m] = gSh[m + 1];
+      ArrayResize(gSh, last);
+      changed = true;
+     }
+   if(changed) ShadowSave();
+  }
+
+string ReadTail(const string file, const int maxLines)
+  {
+   if(!FileIsExist(file, FILE_COMMON)) return "";
+   int h = FileOpen(file, FILE_READ | FILE_TXT | FILE_COMMON | FILE_ANSI);
+   if(h == INVALID_HANDLE) return "";
+   string lines[]; int n = 0;
+   while(!FileIsEnding(h)) { string ln = FileReadString(h); if(ln == "") continue; ArrayResize(lines, n + 1, 1000); lines[n++] = ln; }
+   FileClose(h);
+   string out = n > 0 ? lines[0] + "\n" : "";                       // keep the header
+   for(int k = MathMax(1, n - maxLines); k < n; k++) out += lines[k] + "\n";
+   return out;
+  }
+
+// closed trades of this EA, last 120 days: one line per trade, result in money and in R
+string ClosedTrades()
+  {
+   string out = "position,symbol,dir,open_utc,close_utc,profit,result_R,partial_done\n";
+   if(!HistorySelect(TimeCurrent() - 120 * 86400, TimeCurrent())) return out;
+   long ids[]; int n = 0;
+   for(int k = 0; k < HistoryDealsTotal(); k++)
+     {
+      ulong d = HistoryDealGetTicket(k);
+      if(HistoryDealGetInteger(d, DEAL_MAGIC) != InpMagic || HistoryDealGetInteger(d, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
+      ArrayResize(ids, n + 1); ids[n++] = HistoryDealGetInteger(d, DEAL_POSITION_ID);
+     }
+   for(int i = 0; i < n; i++)
+     {
+      if(!HistorySelectByPosition(ids[i])) continue;
+      string sym = "", dir = ""; datetime to = 0, tc = 0; double pr = 0, risk = 0; bool closed = false;
+      for(int k = 0; k < HistoryDealsTotal(); k++)
+        {
+         ulong d = HistoryDealGetTicket(k);
+         long en = HistoryDealGetInteger(d, DEAL_ENTRY);
+         pr += HistoryDealGetDouble(d, DEAL_PROFIT) + HistoryDealGetDouble(d, DEAL_SWAP) + HistoryDealGetDouble(d, DEAL_COMMISSION);
+         if(en == DEAL_ENTRY_IN)
+           {
+            sym = HistoryDealGetString(d, DEAL_SYMBOL); to = (datetime)HistoryDealGetInteger(d, DEAL_TIME);
+            dir = HistoryDealGetInteger(d, DEAL_TYPE) == DEAL_TYPE_BUY ? "BUY" : "SELL";
+            double r1 = GVg("r" + IntegerToString(ids[i]), 0), lossPerLot = 0, p0 = HistoryDealGetDouble(d, DEAL_PRICE), v = HistoryDealGetDouble(d, DEAL_VOLUME);
+            if(r1 > 0 && OrderCalcProfit(dir == "BUY" ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, sym, v, p0, dir == "BUY" ? p0 - r1 : p0 + r1, lossPerLot)) risk = -lossPerLot;
+           }
+         else { tc = (datetime)HistoryDealGetInteger(d, DEAL_TIME); closed = true; }
+        }
+      if(!closed) continue;
+      out += IntegerToString(ids[i]) + "," + sym + "," + dir + "," + TimeToString(to) + "," + TimeToString(tc) + "," + DoubleToString(pr, 2) + "," +
+             (risk > 0 ? DoubleToString(pr / risk, 2) : "") + "," + (GVg("pd" + IntegerToString(ids[i]), 0) > 0 ? "1" : "0") + "\n";
+     }
+   return out;
+  }
+
+void UploadLogs()
+  {
+   if(!InpUploadLogs || InpGitToken == "" || Tester()) return;
+   if(gLogUpAt != 0 && TimeLocal() - gLogUpAt < InpUploadHours * 3600) return;
+   gLogUpAt = TimeLocal();
+   string acc = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)), stamp = Iso8601(TimeGMT());
+   string e1 = "", e2 = "";
+   string sh = ReadTail(ShFile(), 5000);
+   if(sh != "") e1 = GitPut("tide/logs/shadow_" + acc + ".csv", sh, "Shadow log " + acc + " " + stamp + " (TideEA)");
+   e2 = GitPut("tide/logs/trades_" + acc + "_" + IntegerToString(InpMagic) + ".csv", ClosedTrades(), "Closed trades " + acc + " " + stamp + " (TideEA)");
+   gLogNet = (e1 == "" && e2 == "") ? "logs sent to GitHub " + TimeToString(TimeLocal(), TIME_MINUTES) : "logs not sent: " + (e1 != "" ? e1 : e2);
+  }
+
 //+------------------------------------------------------------------+
 int OnInit()
   {
@@ -1550,6 +1920,7 @@ int OnInit()
    PanelBg();
    PanelMovesBg();
    Poll();
+   ShadowLoad();
    EventSetTimer(1);
    Note("started: " + R.name + ", " + IntegerToString(ArraySize(gP)) + " pairs watched");
    return INIT_SUCCEEDED;
