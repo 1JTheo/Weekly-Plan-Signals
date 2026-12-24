@@ -1,12 +1,12 @@
 version=1
-generated_utc=2026-12-23T22:51:00Z
-valid_until_utc=2026-12-25T04:51:00Z
-as_of=Thu 24 Dec 2026, 00:51 Tallinn
+generated_utc=2026-12-24T06:52:00Z
+valid_until_utc=2026-12-25T12:52:00Z
+as_of=Thu 24 Dec 2026, 08:52 Tallinn
 # ccy=CODE,tide(cb+inv+tr),month,week,crowd_pct,cb,inv,tr
 ccy=USD,4,1,0,83,2,2,0
 ccy=EUR,1,0,-1,21,1,-1,1
 ccy=GBP,2,1,-1,85,1,1,0
-ccy=JPY,1,0,1,62,2,-2,1
+ccy=JPY,1,0,0,62,2,-2,1
 ccy=CHF,-2,0,0,56,0,-2,0
 ccy=CAD,-1,0,1,15,0,0,-1
 ccy=AUD,2,0,0,30,0,2,0
