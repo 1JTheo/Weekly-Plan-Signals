@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.92"
+#property version   "1.93"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -93,7 +93,7 @@ input ENUM_TRIGGER InpTrigger      = TRG_CHOCH; // Entry trigger
 input ENUM_TIMEFRAMES InpEntryTF   = PERIOD_M30;// Entry chart
 input int          InpSwingBars    = 2;         // Swing size (bars each side)
 input double       InpRR           = 2.0;       // Partial take profit at this R (the old 2R target)
-input double       InpPartialPct   = 90;        // % of the trade closed at the partial (0 = off: full TP at the partial R)
+input double       InpPartialPct   = 50;        // % of the trade closed at 2R (timing study: 50% = +12% vs closing all; 0 = off: full TP at the partial R)
 input double       InpTPFinal      = 4.0;       // Runner's real take profit, in R (3 to 5)
 input double       InpLockPips     = 15;        // Runner: stop moves from entry to the partial level once price is this many pips past it
 input double       InpStopBufATR   = 0.2;       // Stop buffer beyond the swing, x ATR

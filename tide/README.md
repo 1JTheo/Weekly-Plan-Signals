@@ -126,3 +126,7 @@ Compare against a second demo copy set to **Random direction** with a different 
 - Timing study (3 years, 28 pairs, 19,185 entries; see the project doc "Tide timing study results"): the number of earlier fake-outs on a pair that week is the strongest sign. 0 fake-outs: 52.8% win, +0.44R; 1: 46.9%, +0.32R; 2+: about 41%, +0.16R. Better on 28 of 28 pairs.
 - Rule (InpMaxFakes = 2): after 2 BOS/CHoCH signals in the tide direction hit their stop before 2R this week (traded or not, counted by the shadow log), the pair takes no new trades until next week. Needs InpShadow on. Counts survive restarts.
 - The v1.91 day rule is now off by default (InpDayGate = false): the first signal of the week was the best entry even on Monday (54% with no earlier fake-out); the Monday losses were mostly second and third attempts.
+
+## v1.93: partial close 50% (all accounts)
+- Timing study second run: of trades reaching 2R, the runner ended back at entry 24.6%, at the 2R lock 41.0%, at 4R 34.3% (average 2.19R vs 2.0R). Average per trade: close 100% +0.268R, 90% +0.275R, 50% +0.301R (+12%), 0% +0.334R.
+- Default InpPartialPct is now 50 on every account (Joseph's choice: prop and personal alike). The runner never adds losses: the stop is at entry by then.
