@@ -20,7 +20,7 @@
 //|  the plan. Allow WebRequest for https://raw.githubusercontent.com|
 //+------------------------------------------------------------------+
 #property copyright "Joseph"
-#property version   "1.91"
+#property version   "1.92"
 #property description "Standalone EA for the Market Tide Monitor plan: weekly direction, daily risk level, CHoCH/BOS/pullback entries."
 #property description "Built-in rules for FTMO, The5ers, FundedNext, FundingPips and My Personal Account. Attach to ONE chart."
 
@@ -103,8 +103,11 @@ input double       InpBreakevenR   = 1.0;       // Move stop to entry at this R 
 input double       InpMaxSpreadPct = 15;        // Skip if spread is more than this % of the stop
 
 input group "Trading days (when the real move usually comes)"
-input bool         InpDayGate      = true;      // Tue-Thu only; Fri only for pairs that joined All 3 agree on Thu/Fri; no Monday entries
+input bool         InpDayGate      = false;     // Tue-Thu only; Fri only for pairs new on Thu/Fri; no Monday (off: the timing study found the fake-out limit works better)
 input bool         InpMonNew       = false;     // Monday: allow pairs that joined All 3 agree on Monday itself (off = no Monday entries)
+
+input group "Fake-out limit (timing study: the strongest sign)"
+input int          InpMaxFakes     = 2;         // Stop new trades on a pair after this many fake-outs in the tide direction this week (0 = off)
 
 input group "Shadow log (learning which signs work)"
 input bool         InpShadow       = true;      // Record every M30 trigger, its signs and its outcome
@@ -253,6 +256,7 @@ void ManageRunner();
 void ShadowAdd(const int i);
 void TrackJoin(const int i);
 string DayGate(const int i);
+int FakeCount(const string sym);
 void ShadowResolve();
 void ShadowLoad();
 void UploadLogs();
@@ -1028,6 +1032,21 @@ void TrackJoin(const int i)
   }
 datetime JoinedAt(const string sym) { return (datetime)(long)GVg("j" + sym, 0); }
 
+// fake-outs this week: BOS/CHoCH signals in the tide direction (traded or not) that hit their stop before 2R.
+// counted by the shadow log, kept in global variables so a restart does not forget them.
+int FakeCount(const string sym)
+  {
+   if((long)GVg("fkw" + sym, -1) != WeekKey(TimeCurrent())) return 0;
+   return (int)GVg("fk" + sym, 0);
+  }
+void FakeAdd(const string sym, const datetime t)
+  {
+   long wk = WeekKey(t);
+   if(wk != WeekKey(TimeCurrent())) return;                         // an old week's record resolving late
+   if((long)GVg("fkw" + sym, -1) != wk) { GVs("fkw" + sym, (double)wk); GVs("fk" + sym, 0); }
+   GVs("fk" + sym, GVg("fk" + sym, 0) + 1);
+  }
+
 // the real move mostly comes Tue-Thu; a pair that only joined All 3 agree on Thu/Fri can still move Thu/Fri
 string DayGate(const int i)
   {
@@ -1276,6 +1295,7 @@ void Work()
       if(HolidayPause()) { gP[i].note = "festive pause: no new trades"; continue; }
       string dgw = DayGate(i);
       if(dgw != "") { gP[i].note = dgw; continue; }
+      if(InpMaxFakes > 0 && FakeCount(gP[i].sym) >= InpMaxFakes) { gP[i].note = IntegerToString(FakeCount(gP[i].sym)) + " fake-outs this week: done with this pair"; continue; }
       if(!SessionOK(gP[i])) { gP[i].note = "outside its sessions"; continue; }
       string blk = BlockedBy(gP[i]);
       if(blk != "") { gP[i].note = "blocked: " + blk; continue; }
@@ -1337,6 +1357,7 @@ void Panel()
    if(gLock != "") Row(r++, ">> " + gLock, DN);
    if(InpShadow) Row(r++, "Shadow log: following " + IntegerToString(ArraySize(gSh)) + ", recorded " + IntegerToString(gShDone) + (gLogNet != "" ? " | " + gLogNet : ""), G);
    if(InpDayGate) Row(r++, "Days: Tue-Thu; Fri only pairs new on Thu/Fri; no Monday", G);
+   if(InpMaxFakes > 0) Row(r++, "Fake-out limit: a pair stops after " + IntegerToString(InpMaxFakes) + " fake-outs in a week", G);
    if(InpPartialPct > 0) Row(r++, "Exit: " + DoubleToString(InpPartialPct, 0) + "% at " + DoubleToString(InpRR, 1) + "R, rest to " + DoubleToString(InpTPFinal, 1) + "R, stop to " + DoubleToString(InpRR, 1) + "R +" + DoubleToString(InpLockPips, 0) + "p", G);
    if(HolidayPause()) Row(r++, ">> Festive pause: no new trades until Jan " + IntegerToString(InpHolToJan + 1), Y);
    else if(MarketHoliday() != "") Row(r++, ">> " + MarketHoliday() + ": thin market, no new trades", Y);
@@ -1820,8 +1841,6 @@ void ShadowAdd(const int i)
    double dist = MathAbs(entry - stop);
    if(dist < InpMinStopATR * atr) { dist = InpMinStopATR * atr; stop = d > 0 ? entry - dist : entry + dist; }
 
-   long wk = WeekKey(TimeCurrent());
-   if(gP[i].shWk != wk) { gP[i].shWk = wk; gP[i].shStops = 0; }
    datetime bt = iTime(sym, InpEntryTF, 0);
    bool traded = OpenedSince(sym, bt) && OpenOn(sym) == d;
    string why = traded ? "traded" : (OpenOn(sym) != 0 ? "a trade already open" : (!gP[i].focus ? "not one of the picks" : Clean(gP[i].note)));
@@ -1833,7 +1852,7 @@ void ShadowAdd(const int i)
                 days[u.day_of_week] + "," + IntegerToString(u.hour) + "," +
                 IntegerToString(SignSweep(sym, d)) + "," + IntegerToString(StructTrend(sym, PERIOD_H4) == d ? 1 : 0) + "," +
                 IntegerToString(CcyFlow(gP[i].base, b)) + "," + IntegerToString(CcyFlow(gP[i].quote, -b)) + "," +
-                IntegerToString(WeekLosses(sym)) + "," + IntegerToString(gP[i].shStops) + "," +
+                IntegerToString(WeekLosses(sym)) + "," + IntegerToString(FakeCount(sym)) + "," +
                 IntegerToString(gP[i].L) + "," + DoubleToString(dist / PipSize(sym), 1) + "," + JoinTxt(sym);
    int k = ArraySize(gSh); ArrayResize(gSh, k + 1);
    gSh[k].t = bt; gSh[k].sym = sym; gSh[k].dir = d; gSh[k].entry = entry; gSh[k].stop = stop; gSh[k].risk = dist; gSh[k].pre = pre;
@@ -1876,9 +1895,7 @@ void ShadowResolve()
       FileWriteString(h, gSh[k].pre + "," + first + "," + (hrs2 < 0 ? "" : DoubleToString(hrs2, 1)) + "," + DoubleToString(maxR, 2) + "," +
                       DoubleToString(MathMin(maxRun, maxR), 2) + "," + endBy + "\n");
       FileClose(h);
-      if(first == "stop")
-         for(int i = 0; i < ArraySize(gP); i++)
-            if(gP[i].sym == gSh[k].sym && gP[i].shWk == WeekKey(gSh[k].t)) gP[i].shStops++;
+      if(first == "stop" && StringFind(gSh[k].pre, ",Pullback,") < 0) FakeAdd(gSh[k].sym, gSh[k].t);
       gShDone++;
       int last = ArraySize(gSh) - 1;
       for(int m = k; m < last; m++) gSh[m] = gSh[m + 1];

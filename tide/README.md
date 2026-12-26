@@ -121,3 +121,8 @@ Compare against a second demo copy set to **Random direction** with a different 
 - The EA remembers when each pair joined the tab this week (first plan of the week counts as joining). A pair that drops out and comes back counts as new from its return.
 - The shadow log still records Monday and Friday triggers, with joined_day and hours_since_joined, so the weekly review can check the rule.
 - Note: the first time the EA runs mid-week, every pair counts as joining that day.
+
+## v1.92: fake-out limit (from the timing study)
+- Timing study (3 years, 28 pairs, 19,185 entries; see the project doc "Tide timing study results"): the number of earlier fake-outs on a pair that week is the strongest sign. 0 fake-outs: 52.8% win, +0.44R; 1: 46.9%, +0.32R; 2+: about 41%, +0.16R. Better on 28 of 28 pairs.
+- Rule (InpMaxFakes = 2): after 2 BOS/CHoCH signals in the tide direction hit their stop before 2R this week (traded or not, counted by the shadow log), the pair takes no new trades until next week. Needs InpShadow on. Counts survive restarts.
+- The v1.91 day rule is now off by default (InpDayGate = false): the first signal of the week was the best entry even on Monday (54% with no earlier fake-out); the Monday losses were mostly second and third attempts.
